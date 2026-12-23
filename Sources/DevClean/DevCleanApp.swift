@@ -68,9 +68,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     /// Clicking a notification opens the window on the tab it's about.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let tab = response.notification.request.content.userInfo["tab"] as? String
+        let info = response.notification.request.content.userInfo
+        let tab = info["tab"] as? String
+        let section = info["section"] as? String
         await MainActor.run {
             if let tab { UserDefaults.standard.set(tab, forKey: "dashboardTab") }
+            if let section { UserDefaults.standard.set(section, forKey: "storageSection") }
             showWindow()
         }
     }

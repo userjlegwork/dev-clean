@@ -6,11 +6,33 @@ public enum Severity: Int, Sendable, Comparable {
     public static func < (lhs: Severity, rhs: Severity) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
+/// What the button on an insight does.
+public enum InsightAction: Sendable, Equatable {
+    case showServers, showDisk, showCaches, showWorktrees
+    /// Offers to quit this "Top memory" row.
+    case quit(AppGroup)
+}
+
 public struct Insight: Sendable, Identifiable, Equatable {
     public var id: String
     public var severity: Severity
     public var title: String
     public var detail: String
+    public var action: InsightAction?
+    /// What it's about when one ID covers several things (the folder that grew).
+    public var subject: String?
+
+    /// Notified and dismissed separately per subject.
+    public var key: String { subject.map { "\(id):\($0)" } ?? id }
+}
+
+/// Alerts the user closed. One stays hidden for as long as it wouldn't notify again (a day, or 6 hours when
+/// critical) and comes back at once if it gets worse.
+public enum InsightDismissals {
+    public static func visible(_ insights: [Insight], dismissed: [String: NotificationRecord],
+                               policy: NotificationPolicy = NotificationPolicy(), now: Date = Date()) -> [Insight] {
+        insights.filter { !policy.isCoolingDown($0, record: dismissed[$0.key], now: now) }
+    }
 }
 
 public struct Thresholds: Sendable {
@@ -28,6 +50,7 @@ public enum Insights {
     public static func evaluate(system: SystemSnapshot, processes: [ProcessSample],
                                 staleProjects: [DevServerProject] = [],
                                 growth: [FolderGrowth] = [],
+                                biggest: AppGroup? = nil,
                                 thresholds: Thresholds = Thresholds()) -> [Insight] {
         var insights: [Insight] = []
 
@@ -38,7 +61,8 @@ public enum Insights {
                 id: "growth", severity: .warning,
                 title: "\(DiskUsage.displayPath(top.path)) grew \(Format.disk(top.bytes)) in \(Growth.duration(top.interval))",
                 detail: (others.isEmpty ? "" : "Also \(others.joined(separator: ", ")). ")
-                    + "See Storage → Disk for what's using space."))
+                    + growthAdvice(top.path),
+                action: growthAction(top.path), subject: top.path))
         }
 
         if !staleProjects.isEmpty {
@@ -47,17 +71,22 @@ public enum Insights {
             insights.append(Insight(
                 id: "stale-servers", severity: .info,
                 title: "\(servers) stale dev server\(servers == 1 ? "" : "s") in \(staleProjects.count) project\(staleProjects.count == 1 ? "" : "s")",
-                detail: "Using \(Format.memory(footprint)). Stop them from the Servers tab."))
+                detail: "Using \(Format.memory(footprint)). They've been up longer than your limit.",
+                action: .showServers))
         }
 
+        let quit = biggest.map(InsightAction.quit)
+        let culprit = biggest.map { "\($0.name) is using the most: \(Format.memory($0.footprint))." }
         switch system.memory.pressure {
         case .normal: break
         case .warning:
             insights.append(Insight(id: "pressure", severity: .warning, title: "Memory pressure is elevated",
-                                    detail: "macOS is compressing and swapping memory. Quit apps you aren't using."))
+                                    detail: "macOS is compressing and swapping memory. " + (culprit ?? "Quit apps you aren't using."),
+                                    action: quit))
         case .critical:
             insights.append(Insight(id: "pressure", severity: .critical, title: "Memory pressure is critical",
-                                    detail: "macOS may start force-quitting apps. Quit something large now."))
+                                    detail: "macOS may start force-quitting apps. " + (culprit ?? "Quit something large now."),
+                                    action: quit))
         }
 
         let diskFree = system.disk.free
@@ -68,7 +97,8 @@ public enum Insights {
                 title: "Only \(Format.disk(diskFree)) of disk free",
                 detail: critical
                     ? "Swap lives on this disk and can no longer grow. Free space before memory runs out."
-                    : "Under \(Format.disk(thresholds.minFreeDisk)). Clear caches or old worktrees soon."))
+                    : "Under \(Format.disk(thresholds.minFreeDisk)). Clear caches or old worktrees soon.",
+                action: .showCaches))
         }
 
         if system.swap.total > 0, system.swap.usedFraction >= thresholds.swapWarningFraction {
@@ -97,6 +127,24 @@ public enum Insights {
         }
 
         return insights.sorted { $0.severity > $1.severity }
+    }
+
+    private static func growthAction(_ path: String) -> InsightAction {
+        if isCodex(path) { return .showWorktrees }
+        return DiskUsage.kind(of: path) == .rebuilds ? .showCaches : .showDisk
+    }
+
+    private static func growthAdvice(_ path: String) -> String {
+        switch growthAction(path) {
+        case .showWorktrees: "Usually new Codex worktrees."
+        case .showCaches: "A cache: it rebuilds itself after a cleanup."
+        default: DiskUsage.hint(for: path).map { $0 + "." } ?? "See what else is using space."
+        }
+    }
+
+    private static func isCodex(_ path: String) -> Bool {
+        let codex = NSHomeDirectory() + "/.codex"
+        return path == codex || path.hasPrefix(codex + "/worktrees")
     }
 
     public static func overall(_ insights: [Insight]) -> Severity {

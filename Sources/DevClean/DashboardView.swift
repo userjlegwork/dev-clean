@@ -11,6 +11,8 @@ struct DashboardView: View {
 
     @AppStorage("dashboardTab") private var tab = Tab.overview
     @State private var showProcesses = false
+    /// Row order while the pointer is over "Top memory".
+    @State private var frozenOrder: [AnyHashable]?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -52,18 +54,14 @@ struct DashboardView: View {
         if !monitor.insights.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(monitor.insights) { insight in
-                    InsightRow(insight: insight)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            switch insight.id {
-                            case "stale-servers": tab = .devServers
-                            case "disk": tab = .storage
-                            case "growth":
-                                UserDefaults.standard.set("disk", forKey: "storageSection")
-                                tab = .storage
-                            default: break
-                            }
+                    InsightRow(monitor: monitor, insight: insight) { action in
+                        if let section = action.storageSection {
+                            UserDefaults.standard.set(section, forKey: "storageSection")
+                            tab = .storage
+                        } else {
+                            tab = .devServers
                         }
+                    }
                 }
             }
         }
@@ -118,7 +116,7 @@ struct DashboardView: View {
     }
 
     private func severity(for id: String) -> Severity {
-        monitor.insights.first { $0.id == id }?.severity ?? .ok
+        monitor.allInsights.first { $0.id == id }?.severity ?? .ok
     }
 
     private var topConsumers: some View {
@@ -135,27 +133,50 @@ struct DashboardView: View {
                 .frame(width: 150)
             }
 
-            if showProcesses {
-                ForEach(monitor.processes.prefix(10)) { process in
-                    ConsumerRow(monitor: monitor, id: "pid:\(process.pid)", pids: [process.pid],
-                                name: process.name,
-                                detail: process.startTime.map { "pid \(process.pid) · \(Format.age(since: $0))" } ?? "pid \(process.pid)",
-                                bytes: process.footprint)
+            VStack(alignment: .leading, spacing: 6) { consumers }
+                // Rows stay put while you aim for a ✕; the numbers keep updating.
+                .onHover { inside in
+                    frozenOrder = !inside ? nil : showProcesses
+                        ? monitor.processes.prefix(10).map { AnyHashable($0.id) } : monitor.apps.prefix(10).map { AnyHashable($0.id) }
                 }
-            } else {
-                ForEach(monitor.apps.prefix(10)) { app in
-                    ConsumerRow(monitor: monitor, id: "app:\(app.name)", pids: app.pids,
-                                name: app.name,
-                                detail: app.processCount == 1 ? "1 process" : "\(app.processCount) processes",
-                                bytes: app.footprint)
+                // In case the popover closes under the pointer and never reports it leaving.
+                .task(id: frozenOrder) {
+                    guard frozenOrder != nil, (try? await Task.sleep(for: .seconds(30))) != nil else { return }
+                    frozenOrder = nil
                 }
-            }
 
             // Wrapping text must ask for its full height, or the popover is sized a line short and the
             // footer ends up against the bottom edge.
             Text("Your processes only. System daemons and WindowServer need admin rights to read.")
                 .font(.caption2).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The top 10, or the ones that were on top when the pointer moved in.
+    private func top<Item: Identifiable>(_ items: [Item]) -> [Item] {
+        guard let frozenOrder else { return Array(items.prefix(10)) }
+        let byID = Dictionary(items.map { (AnyHashable($0.id), $0) }, uniquingKeysWith: { first, _ in first })
+        return frozenOrder.compactMap { byID[$0] }
+    }
+
+    @ViewBuilder
+    private var consumers: some View {
+        if showProcesses {
+            ForEach(top(monitor.processes)) { process in
+                ConsumerRow(monitor: monitor, id: "pid:\(process.pid)", pids: [process.pid],
+                            name: process.name,
+                            detail: process.startTime.map { "pid \(process.pid) · \(Format.age(since: $0))" } ?? "pid \(process.pid)",
+                            bytes: process.footprint)
+            }
+        } else {
+            ForEach(top(monitor.apps)) { app in
+                ConsumerRow(monitor: monitor, id: "app:\(app.name)", pids: app.pids,
+                            name: app.name,
+                            detail: [app.contents, app.processCount == 1 ? "1 process" : "\(app.processCount) processes"]
+                                .compactMap { $0 }.joined(separator: " · "),
+                            bytes: app.footprint, isProtected: app.isProtected)
+            }
         }
     }
 
@@ -195,8 +216,22 @@ private struct MetricGauge: View {
     }
 }
 
+extension InsightAction {
+    /// The Storage section to open, or nil if the action isn't about storage.
+    var storageSection: String? {
+        switch self {
+        case .showDisk: "disk"
+        case .showCaches: "caches"
+        case .showWorktrees: "worktrees"
+        case .showServers, .quit: nil
+        }
+    }
+}
+
 private struct InsightRow: View {
+    let monitor: SystemMonitor
     let insight: Insight
+    let open: (InsightAction) -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -207,7 +242,27 @@ private struct InsightRow: View {
                 Text(insight.title).font(.callout.weight(.medium))
                 Text(insight.detail).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let action = insight.action { button(for: action).controlSize(.small).padding(.top, 2) }
             }
+            Spacer(minLength: 0)
+            Button { monitor.dismiss(insight) } label: { Image(systemName: "xmark").font(.caption2) }
+                .buttonStyle(.borderless).foregroundStyle(.secondary)
+                .help("Hide until it gets worse, or for \(insight.severity == .critical ? "6 hours" : "a day")")
+                .accessibilityLabel("Dismiss \(insight.title)")
+        }
+    }
+
+    @ViewBuilder
+    private func button(for action: InsightAction) -> some View {
+        switch action {
+        case .showServers: Button("Review servers") { open(action) }
+        case .showDisk: Button("Show disk usage") { open(action) }
+        case .showCaches: Button("Review caches") { open(action) }
+        case .showWorktrees: Button("Review worktrees") { open(action) }
+        case .quit(let app):
+            // Same row ID as in "Top memory", so both show the same progress and Force stop.
+            StopControl(monitor: monitor, id: "app:\(app.name)", pids: app.pids, name: app.name, isProtected: app.isProtected,
+                        startLabel: app.projectRoot == nil ? "Quit \(app.name)" : "Stop \(app.name)")
         }
     }
 }
@@ -219,6 +274,7 @@ private struct ConsumerRow: View {
     let name: String
     let detail: String
     let bytes: UInt64
+    var isProtected = false
 
     var body: some View {
         HStack {
@@ -230,31 +286,46 @@ private struct ConsumerRow: View {
             }
             Spacer()
             Text(Format.memory(bytes)).monospacedDigit()
-            stopControl.frame(minWidth: 18, alignment: .trailing)
+            StopControl(monitor: monitor, id: id, pids: pids, name: name, isProtected: isProtected)
+                .frame(minWidth: 18, alignment: .trailing)
         }
         .font(.callout)
+    }
+
+    private var isStubborn: Bool { monitor.stubborn[id] != nil }
+}
+
+/// ✕, then "Quit?" to confirm, then "Force stop" only if it didn't exit.
+private struct StopControl: View {
+    let monitor: SystemMonitor
+    let id: String
+    let pids: [Int32]
+    let name: String
+    let isProtected: Bool
+    /// Shown instead of ✕ where the control stands on its own.
+    var startLabel: String?
+
+    var body: some View {
         // Disarm on its own, so a row clicked earlier doesn't stop on a single click later.
-        .task(id: confirm) {
+        control.task(id: confirm) {
             guard confirm, (try? await Task.sleep(for: .seconds(5))) != nil else { return }
             confirm = false
         }
     }
 
     @State private var confirm = false
-    private var isStubborn: Bool { monitor.stubborn[id] != nil }
 
-    /// ✕, then "Quit?" to confirm, then "Force stop" only if it didn't exit.
     @ViewBuilder
-    private var stopControl: some View {
+    private var control: some View {
         let plan = monitor.stopPlan(for: pids)
         if monitor.stoppingRows.contains(id) {
             ProgressView().controlSize(.mini)
-        } else if isStubborn {
+        } else if monitor.stubborn[id] != nil {
             Button("Force stop") { Task { await monitor.forceStop(row: id) } }
                 .buttonStyle(.borderedProminent).tint(.red).controlSize(.small)
                 .help("Kills \(name) now. Unsaved work is lost.")
-        } else if plan.targets.isEmpty {
-            if plan.protectedCount > 0 {
+        } else if isProtected || plan.targets.isEmpty {
+            if isProtected || plan.protectedCount > 0 {
                 Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
                     .help("Runs in a protected folder (see Servers).")
             } else {
@@ -267,6 +338,8 @@ private struct ConsumerRow: View {
             }
             .buttonStyle(.borderedProminent).tint(.red).controlSize(.small)
             .help(stopHelp(plan))
+        } else if let startLabel {
+            Button(startLabel) { confirm = true }.help(stopHelp(plan))
         } else {
             Button { confirm = true } label: { Image(systemName: "xmark.circle") }
                 .buttonStyle(.borderless).foregroundStyle(.secondary)

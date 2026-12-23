@@ -48,6 +48,24 @@ private func snapshot(diskFree: UInt64 = 200 * GB, swapUsed: UInt64 = 0, swapTot
         #expect(insights.contains { $0.id == "leak-loginwindow" })
     }
 
+    @Test func pressureNamesTheBiggestAppAndOffersToQuitIt() {
+        let chrome = AppGroup(name: "Google Chrome", footprint: 7 * GiB, pids: [1])
+        let insight = Insights.evaluate(system: snapshot(pressure: .critical), processes: [], biggest: chrome).first
+        #expect(insight?.action == .quit(chrome))
+        #expect(insight?.detail.contains("Google Chrome") == true)
+        #expect(Insights.evaluate(system: snapshot(pressure: .warning), processes: []).first?.action == nil)
+    }
+
+    @Test func growthPointsAtWhereToCleanIt() {
+        func action(_ relative: String) -> InsightAction? {
+            let growth = FolderGrowth(path: "\(NSHomeDirectory())/\(relative)", bytes: 5 * GB, interval: 3_600)
+            return Insights.evaluate(system: snapshot(), processes: [], growth: [growth]).first?.action
+        }
+        #expect(action(".codex") == .showWorktrees)
+        #expect(action("Library/Caches/pip") == .showCaches)
+        #expect(action("Downloads") == .showDisk)
+    }
+
     @Test func sortedMostSevereFirst() {
         let insights = Insights.evaluate(system: snapshot(diskFree: 5 * GB, uptimeDays: 30), processes: [])
         #expect(insights.map(\.severity) == [.critical, .info])

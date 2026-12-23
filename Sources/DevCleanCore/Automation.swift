@@ -26,15 +26,17 @@ public struct NotificationPolicy: Sendable {
         var history = history.filter { now.timeIntervalSince($0.value.sent) < max(warningCooldown, criticalCooldown) }
         var send: [Insight] = []
         for insight in insights where insight.severity >= .warning {
-            let cooldown = insight.severity == .critical ? criticalCooldown : warningCooldown
-            if let record = history[insight.id], record.severity >= insight.severity.rawValue,
-               now.timeIntervalSince(record.sent) < cooldown {
-                continue
-            }
+            if isCoolingDown(insight, record: history[insight.key], now: now) { continue }
             send.append(insight)
-            history[insight.id] = NotificationRecord(severity: insight.severity, sent: now)
+            history[insight.key] = NotificationRecord(severity: insight.severity, sent: now)
         }
         return (send, history)
+    }
+
+    /// Whether `record` is recent enough, and about something at least as bad, to stay quiet about `insight`.
+    func isCoolingDown(_ insight: Insight, record: NotificationRecord?, now: Date) -> Bool {
+        guard let record, record.severity >= insight.severity.rawValue else { return false }
+        return now.timeIntervalSince(record.sent) < (insight.severity == .critical ? criticalCooldown : warningCooldown)
     }
 }
 

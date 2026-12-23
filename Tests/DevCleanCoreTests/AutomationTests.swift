@@ -44,6 +44,26 @@ import Testing
         #expect(send.isEmpty)
     }
 
+    @Test func growthInAnotherFolderStillNotifies() {
+        func growth(_ path: String) -> Insight {
+            Insight(id: "growth", severity: .warning, title: path, detail: "", subject: path)
+        }
+        let (_, history) = policy.decide([growth("/h/a")], history: [:], now: start)
+        #expect(policy.decide([growth("/h/a")], history: history, now: start + 60).send.isEmpty)
+        #expect(policy.decide([growth("/h/b")], history: history, now: start + 60).send.map(\.subject) == ["/h/b"])
+    }
+
+    @Test func dismissedAlertsReturnWhenWorseOrAfterTheCooldown() {
+        let warning = insight("disk", .warning), critical = insight("disk", .critical), swap = insight("swap", .warning)
+        let dismissed = ["disk": NotificationRecord(severity: .warning, sent: start)]
+        func visible(_ insights: [Insight], after hours: Double) -> [Insight] {
+            InsightDismissals.visible(insights, dismissed: dismissed, now: start + hours * 3_600)
+        }
+        #expect(visible([warning, swap], after: 23) == [swap])
+        #expect(visible([critical], after: 1) == [critical])
+        #expect(visible([warning], after: 24) == [warning])
+    }
+
     @Test func oldRecordsAreDropped() {
         let (_, history) = policy.decide([insight("swap", .warning)], history: [:], now: start)
         #expect(policy.decide([], history: history, now: start + 25 * 3_600).history.isEmpty)

@@ -28,6 +28,12 @@ public struct AppGroup: Sendable, Identifiable, Equatable {
     public var name: String
     public var footprint: UInt64
     public var pids: [Int32]
+    /// Set when the row is a dev project rather than an app (see `ProjectGrouper`).
+    public var projectRoot: String?
+    /// What runs in the project: "Django, Celery".
+    public var contents: String?
+    /// In a protected folder, so the row can't be stopped as a whole.
+    public var isProtected = false
 
     public var id: String { name }
     public var processCount: Int { pids.count }

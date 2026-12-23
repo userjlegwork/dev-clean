@@ -27,7 +27,11 @@ needs the bundled app.
   `ProcessStopper` sends SIGTERM (SIGINT for Postgres), waits, then SIGKILLs,
   re-checking each PID's start time so a reused PID is never hit.
   `StopPlanner` decides what the ✕ on a "Top memory" row may stop: never macOS
-  itself, DevClean, or servers in protected folders and their children. Apps
+  itself, DevClean, or servers in protected folders and their children.
+  `ProjectGrouper` lists dev processes there by project (git checkout, or the
+  folder a script runs in), so ✕ stops one project's processes. Projects in
+  protected folders are locked, Postgres keeps its own row, and coding agents
+  (Claude, Codex…) with what they start are kept out of the project's row. Apps
   are asked to quit normally (so they can offer to save) and other processes
   get their stop signal; nothing is killed unless you then click Force stop,
   offered for 2 minutes on a row that didn't exit.
@@ -73,7 +77,9 @@ needs the bundled app.
 
 - Automation (`NotificationPolicy`, `AutoCleanPolicy`): warnings and critical
   insights become notifications (a warning at most once a day, a critical one
-  every 6 hours, a worse one right away). Opt-in automatic cleanup, when free
+  every 6 hours, a worse one right away; growth counts per folder). Each alert
+  has a button for what to do about it and an ✕ that hides it on the same
+  schedule (`InsightDismissals`). Opt-in automatic cleanup, when free
   space is low or weekly and at most daily, runs only caches that rebuild
   themselves (uv, npm, pnpm unused, Bun, pip, Homebrew), skipping anything in
   use; uv also waits until no `uv` process runs. Settings live in the gear tab.
@@ -129,6 +135,8 @@ would break shows up before a release.
 | M5 | Notifications and scheduled safe cleanup | done |
 | M6 | Developer ID signing and notarization | scripted; first signed release needs a Developer ID |
 | M7 | Quit or force stop apps and processes from Top memory | done |
+| M8 | Top memory by project; alerts with a direct action and dismiss | done |
+| M9 | One "Free up space" button for preselected caches and idle worktrees | planned |
 
 Space freed should be reported from free-space before/after, not file sizes:
 APFS clones mean deleting a cache can free much less than its size (clearing

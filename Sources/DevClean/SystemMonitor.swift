@@ -11,10 +11,16 @@ final class SystemMonitor {
     private(set) var processes: [ProcessSample] = []
     private(set) var apps: [AppGroup] = []
     private(set) var projects: [DevServerProject] = []
-    private(set) var insights: [Insight] = []
+    /// Everything worth knowing right now; colors the gauges.
+    private(set) var allInsights: [Insight] = []
+    /// The same without the ones you dismissed: what the alerts, menu-bar icon and notifications show.
+    var insights: [Insight] { InsightDismissals.visible(allInsights, dismissed: dismissed) }
+    private var dismissed: [String: NotificationRecord] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(dismissed), forKey: Keys.dismissed) }
+    }
     /// Folders that grew fast, from the latest disk-usage scan.
     var growth: [FolderGrowth] = [] {
-        didSet { if let system { insights = Insights.evaluate(system: system, processes: processes, staleProjects: staleProjects, growth: growth) } }
+        didSet { updateInsights() }
     }
     private(set) var lastError: String?
 
@@ -57,6 +63,7 @@ final class SystemMonitor {
     private enum Keys {
         static let protectedPaths = "protectedPaths"
         static let staleAfterHours = "staleAfterHours"
+        static let dismissed = "dismissedInsights"
     }
 
     private var pollTask: Task<Void, Never>?
@@ -69,6 +76,8 @@ final class SystemMonitor {
         protectedPaths = defaults.stringArray(forKey: Keys.protectedPaths) ?? DevServerRules.defaultProtectedPaths
         let hours = defaults.integer(forKey: Keys.staleAfterHours)
         staleAfterHours = hours > 0 ? hours : 24
+        dismissed = defaults.data(forKey: Keys.dismissed)
+            .flatMap { try? JSONDecoder().decode([String: NotificationRecord].self, from: $0) } ?? [:]
 
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -80,13 +89,15 @@ final class SystemMonitor {
 
     func refresh() async {
         let rules = rules
-        let (snapshot, samples, projects) = await Task.detached(priority: .utility) {
+        let (snapshot, samples, projects, apps) = await Task.detached(priority: .utility) {
             let samples = ProcessScanner.scan()
-            return (Result { try SystemMetrics.snapshot() }, samples, DevServerScanner.scan(samples, rules: rules))
+            let projects = DevServerScanner.scan(samples, rules: rules)
+            let apps = ProjectGrouper(rules: rules).group(samples, projects: projects)
+            return (Result { try SystemMetrics.snapshot() }, samples, projects, apps)
         }.value
 
         processes = samples.sorted { $0.footprint > $1.footprint }
-        apps = ProcessScanner.group(samples)
+        self.apps = apps
         self.projects = projects
         planner = StopPlanner(samples: samples, projects: projects)
         // Force stop is only offered for a while: if you cancelled the quit to keep working, one click
@@ -97,12 +108,26 @@ final class SystemMonitor {
         switch snapshot {
         case .success(let system):
             self.system = system
-            insights = Insights.evaluate(system: system, processes: samples, staleProjects: staleProjects, growth: growth)
+            updateInsights()
             lastError = nil
             onRefresh?()
         case .failure(let error):
             lastError = String(describing: error)
         }
+    }
+
+    private func updateInsights() {
+        guard let system else { return }
+        let biggest = apps.first { !$0.isProtected && !planner.plan(for: $0.pids).targets.isEmpty }
+        allInsights = Insights.evaluate(system: system, processes: processes, staleProjects: staleProjects,
+                                        growth: growth, biggest: biggest)
+    }
+
+    /// Hides an alert until it gets worse or its cooldown passes.
+    func dismiss(_ insight: Insight) {
+        let now = Date()
+        dismissed = dismissed.filter { now.timeIntervalSince($0.value.sent) < 86_400 }
+        dismissed[insight.key] = NotificationRecord(severity: insight.severity, sent: now)
     }
 
     /// Reads free disk space now, without waiting for the next poll.

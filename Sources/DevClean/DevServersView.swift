@@ -68,6 +68,10 @@ struct DevServersView: View {
             }
         }
         .onChange(of: stale.count) { confirmStopAll = false }
+        .task(id: confirmStopAll) {
+            guard confirmStopAll, (try? await Task.sleep(for: .seconds(5))) != nil else { return }
+            confirmStopAll = false
+        }
     }
 
     /// Stale first, then unprotected, then protected; oldest first within each.
@@ -169,6 +173,11 @@ private struct InstanceRow: View {
         }
         .padding(.leading, 18)
         .help(processList)
+        // Disarm on its own, as in "Top memory".
+        .task(id: confirm) {
+            guard confirm, (try? await Task.sleep(for: .seconds(5))) != nil else { return }
+            confirm = false
+        }
     }
 
     private var details: String {

@@ -279,7 +279,7 @@ public enum DevServerScanner {
         return gitRoot(workingDirectory) ?? workingDirectory
     }
 
-    static func gitRoot(from directory: String, fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> String? {
+    public static func gitRoot(from directory: String, fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> String? {
         var current = directory
         while current != "/" && !current.isEmpty {
             // `.git` is a directory in a checkout and a file in a worktree.

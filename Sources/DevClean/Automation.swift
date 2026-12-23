@@ -105,16 +105,17 @@ final class Automation {
         self.history = history
         defaults.set(try? JSONEncoder().encode(history), forKey: Keys.history)
         for insight in send {
-            post(id: insight.id, title: insight.title, body: insight.detail, tab: Self.tab(for: insight.id))
+            post(id: insight.key, title: insight.title, body: insight.detail, tab: Self.tab(for: insight.id),
+                 section: insight.action?.storageSection)
         }
     }
 
-    private func post(id: String, title: String, body: String, tab: String) {
+    private func post(id: String, title: String, body: String, tab: String, section: String? = nil) {
         guard notificationsEnabled, canNotify else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.userInfo = ["tab": tab]
+        content.userInfo = section.map { ["tab": tab, "section": $0] } ?? ["tab": tab]
         // Same identifier replaces an older notification about the same thing.
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
