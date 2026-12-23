@@ -32,21 +32,31 @@ final class StorageModel {
         selected = Set(targets.filter(\.selectedByDefault).map(\.id))
     }
 
-    /// Sizes every target in parallel. Big caches (hundreds of thousands of files) take a while.
-    func scan() async {
+    /// Sizes every target. Big caches (hundreds of thousands of files) take a while.
+    func scan(_ level: LowPriority.Level = .waiting) async {
         guard sizing.isEmpty else { return }
-        sizing = Set(targets.map(\.id))
+        await size(targets, level)
+        lastScan = Date()
+    }
+
+    private func size(_ chosen: [CleanupTarget], _ level: LowPriority.Level) async {
+        guard sizing.isEmpty else { return }
+        sizing = Set(chosen.map(\.id))
         refreshPlans()
         await withTaskGroup(of: (String, UInt64).self) { group in
-            for target in targets {
-                group.addTask(priority: .utility) { (target.id, CleanupRunner.estimate(target)) }
+            var pending = chosen[...]
+            for _ in 0..<level.width {
+                guard let target = pending.popFirst() else { break }
+                group.addTask { (target.id, await LowPriority.run(level) { CleanupRunner.estimate(target) }) }
             }
             for await (id, size) in group {
                 sizes[id] = size
                 sizing.remove(id)
+                if let target = pending.popFirst() {
+                    group.addTask { (target.id, await LowPriority.run(level) { CleanupRunner.estimate(target) }) }
+                }
             }
         }
-        lastScan = Date()
     }
 
     /// Dry run: what each target would do and whether something running blocks it.
@@ -99,7 +109,8 @@ final class StorageModel {
         if failures > 0 { text += " \(failures) didn't finish; see below." }
         summary = (automatic ? "Automatic cleanup: " : "") + text
 
-        await scan()
+        // Only what was cleaned changed size.
+        await size(chosen, automatic ? .background : .waiting)
         return (UInt64(totalFreed), failures)
     }
 }

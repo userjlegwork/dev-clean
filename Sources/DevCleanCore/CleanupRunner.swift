@@ -58,7 +58,43 @@ public struct RunningProcesses: Sendable {
         self.init(names: Set(samples.map(\.name)), executablePaths: samples.compactMap(\.executablePath))
     }
 
-    public static func current() -> RunningProcesses { RunningProcesses(ProcessScanner.scan()) }
+    public static func current() -> RunningProcesses {
+        let samples = ProcessScanner.scan()
+        var running = RunningProcesses(samples)
+        for sample in samples where interpreters.contains(where: sample.name.lowercased().hasPrefix) {
+            if let tool = ProcessScanner.arguments(pid: sample.pid).flatMap(installer(arguments:)) { running.names.insert(tool) }
+        }
+        return running
+    }
+
+    /// npm, pnpm, pip and brew are scripts, so the process is named after what runs them.
+    static let interpreters = ["node", "npm", "pnpm", "python", "pip", "ruby", "bash", "sh"]
+    /// Subcommands that fill the package cache. Not `run` or `exec`: dev servers and npx tools stay alive for
+    /// days, and would keep the cache from ever being cleaned.
+    static let installCommands: Set<String> = [
+        "install", "i", "ci", "add", "update", "up", "upgrade", "dedupe", "fetch", "import", "create", "init",
+        "link", "rebuild", "cache", "store", "prune", "pack", "audit",
+    ]
+
+    /// The package manager a script process is running an install with, or nil.
+    /// npm renames its process to "npm install …", so the first argument can hold the whole command.
+    static func installer(arguments: [String]) -> String? {
+        let words = arguments.flatMap { $0.split(separator: " ").map(String.init) }
+        for (index, word) in words.prefix(12).enumerated() {
+            let name = (word as NSString).lastPathComponent
+            switch name {
+            case "brew", "brew.rb", "brew.sh": return "brew"
+            case "pip", "pip3": return "pip"
+            case _ where name.hasPrefix("pip3."): return "pip"
+            case "npm", "npm-cli.js", "pnpm", "pnpm.cjs":
+                let command = words.dropFirst(index + 1).first { !$0.hasPrefix("-") }
+                guard let command, installCommands.contains(command) else { return nil }
+                return name.hasPrefix("p") ? "pnpm" : "npm"
+            default: continue
+            }
+        }
+        return nil
+    }
 }
 
 public enum CleanupRunner {

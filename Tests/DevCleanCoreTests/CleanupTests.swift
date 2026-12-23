@@ -202,6 +202,38 @@ private let nothingRunning = RunningProcesses(names: [], executablePaths: [])
         #expect(DirectorySizer.allocatedSize(of: box.home + "/a") >= 1 << 20)
     }
 
+    @Test func sizerSkipsFoldersAndSymlinks() throws {
+        let box = try Sandbox()
+        try box.file("a/keep.bin", bytes: 1 << 20)
+        try box.file("a/skip/big.bin", bytes: 1 << 20)
+        try box.file("other/big.bin", bytes: 1 << 20)
+        try FileManager.default.createSymbolicLink(atPath: box.home + "/a/link", withDestinationPath: box.home + "/other")
+        let size = DirectorySizer.allocatedSize(of: box.home + "/a") { $0 == "skip" }
+        #expect(size >= 1 << 20 && size < 2 << 20)
+        #expect(DirectorySizer.allocatedSize(of: box.home + "/missing") == 0)
+    }
+
+    @Test func recognizesPackageManagersRunAsScripts() {
+        func tool(_ arguments: String...) -> String? { RunningProcesses.installer(arguments: arguments) }
+        #expect(tool("node", "/opt/homebrew/bin/npm", "install") == "npm")
+        #expect(tool("npm install react") == "npm") // npm renames its process
+        #expect(tool("node", "/opt/homebrew/bin/pnpm", "--silent", "add", "x") == "pnpm")
+        #expect(tool("/usr/bin/python3", "-m", "pip", "install", "x") == "pip")
+        #expect(tool("python", "/venv/bin/pip3.12", "install") == "pip")
+        #expect(tool("/bin/bash", "/opt/homebrew/bin/brew", "upgrade") == "brew")
+        // A dev server doesn't hold the cache.
+        #expect(tool("npm run dev") == nil)
+        #expect(tool("node", "/x/node_modules/.bin/vite") == nil)
+        #expect(tool() == nil)
+
+        let targets = CleanupCatalog.standard(home: "/Users/me", fileExists: { _ in true })
+        for id in ["npm", "pnpm", "pip", "homebrew"] {
+            let target = targets.first { $0.id == id }!
+            let name = id == "homebrew" ? "brew" : id
+            #expect(CleanupRunner.blockers(for: target, running: RunningProcesses(names: [name], executablePaths: [])) == [name])
+        }
+    }
+
     @Test func logRoundTrips() throws {
         let box = try Sandbox()
         let log = CleanupLog(url: box.root.appendingPathComponent("logs/cleanup.log"))

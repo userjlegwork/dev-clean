@@ -28,6 +28,7 @@ public enum CommandRunner {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.qualityOfService = .utility
         process.standardOutput = handle
         process.standardError = handle
         var environment = ProcessInfo.processInfo.environment

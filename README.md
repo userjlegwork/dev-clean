@@ -35,16 +35,17 @@ needs the bundled app.
   are asked to quit normally (so they can offer to save) and other processes
   get their stop signal; nothing is killed unless you then click Force stop,
   offered for 2 minutes on a row that didn't exit.
-- `Sources/DevClean`: SwiftUI `MenuBarExtra`, polling every 5 s. Protected
+- `Sources/DevClean`: SwiftUI `MenuBarExtra`, polling every 5 s while the
+  dashboard is open and every 30 s otherwise. Protected
   folders and the stale cutoff are stored in `UserDefaults`.
 - `Support/Info.plist`: bundle metadata (`LSUIElement`, so no Dock icon).
 - Cleanup (`CleanupCatalog`, `CleanupRunner`): each target either empties a
   cache folder, removes old `name-<version>` folders, or runs the tool's own
   command (`uv cache clean`, `pnpm store prune`, `xcrun simctl …`). Deletes
   only real folders at least two levels inside home, refuses symlinks, and
-  won't run while a blocking process (Xcode, Simulator, Playwright browsers…)
-  is alive. Caches are deleted outright since they rebuild; nothing here goes
-  to the Trash because that wouldn't free space. Every run is appended to
+  won't run while a blocking process (Xcode, Simulator, Playwright browsers,
+  a running npm, pnpm, pip or brew install…) is alive. Caches are deleted
+  outright since they rebuild; nothing here goes to the Trash because that wouldn't free space. Every run is appended to
   `~/Library/Logs/DevClean/cleanup.log` (JSON lines).
 - Worktrees (`Worktrees`): finds the repositories behind Codex worktrees (plus
   any added by hand) and lists their linked worktrees. One is removable only
@@ -52,24 +53,35 @@ needs the bundled app.
   remote, no process running inside it, and isn't locked or protected.
   Removal is plain `git worktree remove` (no `--force`), so git refuses too if
   anything changed since the check. Worktrees whose files iCloud has offloaded
-  are left alone: `git status` would download every file. Last activity comes
-  from the reflog entries, not file dates (`git gc` rewrites those).
+  are left alone: `git status` would download every file. Last activity is
+  the latest of the last reflog entry (not the reflog's file date, which
+  `git gc` rewrites), the index's date (editors and prompts refresh it) and the
+  newest file outside `node_modules`. DevClean's own `git status` runs with
+  `--no-optional-locks`, so it never counts as activity.
   Folders under `~/.codex/worktrees` that no repository lists any more
   ("leftover") show up too. Git can't check them, so one is deleted only if
-  nothing runs inside, no file near the top changed in the last day, and any
+  nothing runs inside, no file changed in the last day, and any
   full clone in it has no uncommitted or unpushed work; only direct, real
   (non-symlink) children of `~/.codex/worktrees` are ever deleted.
 - Disk usage (`DiskUsage`, `UsageHistory`, `Growth`): sizes every folder in
   home, `~/Library` split by app (Application Support and Caches one level
-  deeper), `/Applications` and Homebrew, and labels each (rebuilds itself,
-  your files, managed by an app). Other apps' sandboxes (`~/Library/Containers`,
+  deeper), `~/.codex` by subfolder, `/Applications` and Homebrew, and labels
+  each (rebuilds itself, your files, managed by an app). Other apps' sandboxes (`~/Library/Containers`,
   so Docker's disk), cloud mounts and photo libraries aren't opened, since macOS
-  would ask for permission; they show as "Everything else". Runs in the
-  background shortly after launch, every 6 hours and when free space drops by
-  3 GB; snapshots are kept for 14 days in
+  would ask for permission; they show as "Everything else". Scans in
+  the background shortly after launch, every 6 hours if free space changed by
+  1 GB (at least every 20 hours), and when it drops by 3 GB, at most hourly
+  (`Growth.shouldScan`). They wait while the Mac is busy, hot or in Low Power
+  Mode, and routine ones also on battery (`ScanConditions`). A switch in
+  Settings turns them off, growth warnings included; snapshots are kept for 14 days in
   `~/Library/Application Support/DevClean/usage-history.json`. A folder that
   grew 3 GB or more since a scan 15 minutes to 24 hours earlier becomes a
   warning (and a notification).
+- Scan cost (`FileTree`, `LowPriority`): folders are walked with `fts`, one at a
+  time at background priority when nobody asked for the scan, two at a time when
+  someone did. The walks run on a dispatch queue because a `Task` awaited by the
+  UI is raised to the UI's priority. After a cleanup only what was cleaned is
+  measured again.
 - Large files (`LargeFileFinder`): Spotlight for home plus a walk of
   dot-folders (which Spotlight skips), ignoring phone/iCloud mounts. Files go
   to the Trash; anything under `~/Library` or open in a process (`lsof`) can
@@ -80,9 +92,14 @@ needs the bundled app.
   every 6 hours, a worse one right away; growth counts per folder). Each alert
   has a button for what to do about it and an ✕ that hides it on the same
   schedule (`InsightDismissals`). Opt-in automatic cleanup, when free
-  space is low or weekly and at most daily, runs only caches that rebuild
-  themselves (uv, npm, pnpm unused, Bun, pip, Homebrew), skipping anything in
-  use; uv also waits until no `uv` process runs. Settings live in the gear tab.
+  space is low, every 2 days or weekly (at most daily; schedules wait while the
+  Mac is busy), runs only caches that rebuild themselves (uv, npm, pnpm unused,
+  Bun, pip, Homebrew), skipping anything in use; uv also waits until no `uv`
+  process runs. A separate switch, off by default, also removes worktrees
+  (`Worktrees.reasonsToKeep`): on top of the manual checks they need 7 days
+  without activity and no ignored file that exists nowhere else (a `.env` that
+  differs from the main checkout's keeps the worktree). Leftover folders stay
+  manual. Settings live in the gear tab.
 
 Read-only checks against this machine (they stop and delete nothing):
 
@@ -137,6 +154,7 @@ would break shows up before a release.
 | M7 | Quit or force stop apps and processes from Top memory | done |
 | M8 | Top memory by project; alerts with a direct action and dismiss | done |
 | M9 | One "Free up space" button for preselected caches and idle worktrees | planned |
+| M10 | Lighter background scans; automatic cleanup every 2 days and of idle worktrees | done |
 
 Space freed should be reported from free-space before/after, not file sizes:
 APFS clones mean deleting a cache can free much less than its size (clearing

@@ -17,7 +17,9 @@ public enum LargeFileFinder {
     /// (~/.android emulators, model caches). Sorted largest first.
     public static func find(home: String = NSHomeDirectory(), minimumSize: UInt64 = defaultMinimumSize) async -> [LargeFile] {
         let indexed = await spotlight(home: home, minimumSize: minimumSize)
-        let hidden = walk(hiddenFolders(home: home), minimumSize: minimumSize, home: home)
+        let hidden = await LowPriority.run(.waiting) {
+            walk(hiddenFolders(home: home), minimumSize: minimumSize, home: home)
+        }
         var seen = Set<String>()
         return (indexed + hidden)
             .filter { !isExcluded($0, home: home) && seen.insert($0).inserted }
@@ -43,23 +45,9 @@ public enum LargeFileFinder {
 
     static func walk(_ roots: [String], minimumSize: UInt64, home: String) -> [String] {
         var found: [String] = []
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
         for root in roots {
-            guard let enumerator = FileManager.default.enumerator(
-                at: URL(fileURLWithPath: root), includingPropertiesForKeys: keys, options: [],
-                errorHandler: { _, _ in true }) else { continue }
-            for case let url as URL in enumerator {
-                guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
-                // The enumerator can report /var as /private/var.
-                let path = DevServerRules.normalize(url.path)
-                if values.isDirectory == true {
-                    if skippedFolderNames.contains(url.lastPathComponent) || isExcluded(path, home: home) {
-                        enumerator.skipDescendants()
-                    }
-                } else if values.isRegularFile == true,
-                          UInt64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0) >= minimumSize {
-                    found.append(path)
-                }
+            FileTree.walk(root, enter: { !skippedFolderNames.contains($0.name) && !isExcluded($0.path, home: home) }) { entry in
+                if entry.isRegularFile, entry.allocatedSize >= minimumSize { found.append(entry.path) }
             }
         }
         return found

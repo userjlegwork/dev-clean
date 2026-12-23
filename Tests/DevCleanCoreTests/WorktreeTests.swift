@@ -128,6 +128,54 @@ private final class GitSandbox {
         #expect(await Worktrees.status(wt, processes: []).unpushedCommits == 0)
     }
 
+    @Test func automaticRemovalNeedsAWeekWithoutActivity() async throws {
+        let box = try GitSandbox()
+        let wt = try await box.listed()
+        #expect(await Worktrees.removeIfIdle(wt, protectedPaths: []) == ["Used in the last 7 days"])
+
+        // Everything was just created, so look at it from the future.
+        let later = Date() + 8 * 86_400
+        #expect(await Worktrees.removeIfIdle(wt, protectedPaths: [box.worktree], now: later) == ["In a protected folder"])
+        #expect(FileManager.default.fileExists(atPath: box.worktree))
+        #expect(await Worktrees.removeIfIdle(wt, protectedPaths: [], now: later) == [])
+        #expect(!FileManager.default.fileExists(atPath: box.worktree))
+    }
+
+    @Test func automaticRemovalKeepsDirtyAndUnrecoverable() async throws {
+        let box = try GitSandbox()
+        let wt = try await box.listed()
+        let later = Date() + 8 * 86_400
+        try box.sh("printf '.env\\nnode_modules\\n' >> repo/.git/info/exclude && mkdir wt/node_modules && echo x > wt/node_modules/x")
+
+        try box.sh("echo SECRET=1 > wt/.env")
+        #expect(await Worktrees.unrecoverableIgnoredFiles(wt) == [".env"])
+        #expect(await Worktrees.removeIfIdle(wt, protectedPaths: [], now: later).first?.contains(".env") == true)
+
+        // The same .env is in the main checkout, so nothing would be lost.
+        try box.sh("cp wt/.env repo/.env")
+        #expect(await Worktrees.unrecoverableIgnoredFiles(wt) == [])
+
+        try box.sh("echo new > wt/untracked.txt")
+        #expect(await Worktrees.removeIfIdle(wt, protectedPaths: [], now: later) == ["1 uncommitted change"])
+        try box.sh("rm wt/untracked.txt")
+        #expect(await Worktrees.removeIfIdle(wt, protectedPaths: [], now: later) == [])
+    }
+
+    @Test func recentFileCountsAsActivityAndUnknownIsKept() async throws {
+        let box = try GitSandbox()
+        let wt = try await box.listed()
+        let future = Date() + 5 * 86_400
+        try box.sh("echo '*.log' >> repo/.git/info/exclude && mkdir -p wt/deep/b/c/d && echo x > wt/deep/b/c/d/server.log")
+        try FileManager.default.setAttributes([.modificationDate: future], ofItemAtPath: box.worktree + "/deep/b/c/d/server.log")
+        let status = await Worktrees.status(wt, processes: [])
+        #expect(abs(try #require(status.lastActivity).timeIntervalSince(future)) < 1)
+        #expect(Worktrees.reasonsToKeep(wt, status: status, protectedPaths: [], now: future + 86_400) == ["Used in the last 7 days"])
+        #expect(Worktrees.reasonsToKeep(wt, status: WorktreeStatus(), protectedPaths: []) == ["Couldn't tell when it was last used"])
+
+        let orphan = Worktree(path: "/tmp/x", repository: "", isLocked: false, isPrunable: false, isOrphan: true)
+        #expect(!Worktrees.reasonsToKeep(orphan, status: status, protectedPaths: []).isEmpty)
+    }
+
     @Test func stopsWhatRunsInside() async throws {
         let box = try GitSandbox()
         let wt = try await box.listed()

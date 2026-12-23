@@ -38,7 +38,7 @@ public struct Worktree: Sendable, Identifiable, Equatable {
 public struct WorktreeStatus: Sendable, Equatable {
     public var changedFiles: Int
     public var unpushedCommits: Int
-    /// Last checkout or commit, from the worktree's reflog.
+    /// Last sign of someone working here: a commit or checkout, git reading it, or a file changing.
     public var lastActivity: Date?
     /// Processes whose working directory or executable is inside the worktree.
     public var processes: [RunningProcess]
@@ -139,22 +139,22 @@ public enum Worktrees {
         return orphans
     }
 
-    /// Git can't say what changed in an orphan, so its status is the newest file date near the top,
+    /// Git can't say what changed in an orphan, so its status is the newest file date,
     /// processes inside, and, for any full clone in it (a `.git` folder), uncommitted and unpushed work.
     static func orphanStatus(_ orphan: Worktree, processes: [RunningProcess]) async -> WorktreeStatus {
-        let activity = newestModification(orphan.path, depth: 3)
-        let inside = processesInside(orphan.path, processes)
-        var status = WorktreeStatus(lastActivity: activity, processes: inside)
+        var status = WorktreeStatus(processes: processesInside(orphan.path, processes))
         let fm = FileManager.default
+        // First: walking offloaded folders would download them.
+        guard !orphan.contents.contains(where: { hasOfflineFiles("\(orphan.path)/\($0)") }) else {
+            status.error = "Files are offloaded to iCloud, so changes can't be checked"
+            return status
+        }
+        status.lastActivity = await LowPriority.run(.waiting) { newestModification(orphan.path) }
         for name in orphan.contents {
             let path = "\(orphan.path)/\(name)"
-            if hasOfflineFiles(path) {
-                status.error = "Files are offloaded to iCloud, so changes can't be checked"
-                return status
-            }
             var isDirectory: ObjCBool = false
             guard fm.fileExists(atPath: path + "/.git", isDirectory: &isDirectory), isDirectory.boolValue else { continue }
-            let changes = await CommandRunner.run(git, ["-C", path, "status", "--porcelain"], timeout: .seconds(30))
+            let changes = await CommandRunner.run(git, statusCommand(path), timeout: .seconds(30))
             let unpushed = await CommandRunner.run(git, ["-C", path, "rev-list", "--count", "--branches", "--not", "--remotes"],
                                                    timeout: .seconds(30))
             guard changes.status == 0, unpushed.status == 0,
@@ -168,16 +168,12 @@ public enum Worktrees {
         return status
     }
 
-    /// Newest modification date of `path` and what's under it, `depth` levels down. Skips node_modules
-    /// and .git, whose dates change on installs and fetches rather than on someone's work.
-    static func newestModification(_ path: String, depth: Int) -> Date? {
-        let fm = FileManager.default
-        var newest = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date
-        guard depth > 0, isRealDirectory(path) else { return newest }
-        for name in (try? fm.contentsOfDirectory(atPath: path)) ?? [] where name != "node_modules" && name != ".git" {
-            if let date = newestModification("\(path)/\(name)", depth: depth - 1), date > (newest ?? .distantPast) {
-                newest = date
-            }
+    /// Newest modification date of `path` and everything under it. Skips node_modules and .git, whose
+    /// dates change on installs and fetches rather than on someone's work.
+    static func newestModification(_ path: String) -> Date? {
+        var newest: Date?
+        FileTree.walk(path, enter: { $0.name != "node_modules" && $0.name != ".git" }) { entry in
+            if entry.modified > (newest ?? .distantPast) { newest = entry.modified }
         }
         return newest
     }
@@ -245,14 +241,16 @@ public enum Worktrees {
     public static func status(_ worktree: Worktree, processes: [RunningProcess]) async -> WorktreeStatus {
         if worktree.isOrphan { return await orphanStatus(worktree, processes: processes) }
         guard !worktree.isPrunable else { return WorktreeStatus() }
-        let activity = lastActivity(worktree.path)
+        var activity = lastActivity(worktree.path)
 
         // git status would make iCloud download every offloaded file (and hang meanwhile).
         if hasOfflineFiles(worktree.path) {
             return WorktreeStatus(lastActivity: activity, error: "Files are offloaded to iCloud, so changes can't be checked")
         }
+        let edited = await LowPriority.run(.waiting) { newestModification(worktree.path) }
+        activity = [activity, edited].compactMap { $0 }.max()
 
-        let changes = await CommandRunner.run(git, ["-C", worktree.path, "status", "--porcelain"], timeout: .seconds(30))
+        let changes = await CommandRunner.run(git, statusCommand(worktree.path), timeout: .seconds(30))
         guard changes.status == 0, !changes.timedOut else {
             return WorktreeStatus(lastActivity: activity,
                                   error: changes.timedOut ? "git status timed out" : "git status failed: \(changes.tail)")
@@ -270,17 +268,26 @@ public enum Worktrees {
             processes: processesInside(worktree.path, processes))
     }
 
-    /// Time of the last reflog entry (checkout, commit, reset). The reflog file's own date isn't used:
+    /// `git status` that leaves the index alone: it doesn't hold a lock your own git could trip over, and
+    /// doesn't touch the index date that `lastActivity` reads.
+    static func statusCommand(_ path: String, _ options: String...) -> [String] {
+        ["--no-optional-locks", "-C", path, "status", "--porcelain"] + options
+    }
+
+    /// The later of the last reflog entry (checkout, commit, reset) and the index's date, which also moves
+    /// when an editor or a shell prompt refreshes git status. The reflog file's own date isn't used:
     /// `git gc` rewrites it.
     static func lastActivity(_ path: String) -> Date? {
         guard let contents = try? String(contentsOfFile: path + "/.git", encoding: .utf8),
               let line = contents.split(whereSeparator: \.isNewline).first, line.hasPrefix("gitdir: ") else { return nil }
         let gitDir = String(line.dropFirst("gitdir: ".count))
-        if let reflog = try? String(contentsOfFile: gitDir + "/logs/HEAD", encoding: .utf8),
-           let last = reflog.split(whereSeparator: \.isNewline).last, let date = reflogDate(String(last)) {
-            return date
+        func modified(_ name: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: gitDir + "/" + name))?[.modificationDate] as? Date
         }
-        return (try? FileManager.default.attributesOfItem(atPath: gitDir + "/HEAD"))?[.modificationDate] as? Date
+        let reflog = (try? String(contentsOfFile: gitDir + "/logs/HEAD", encoding: .utf8))
+            .flatMap { $0.split(whereSeparator: \.isNewline).last }
+            .flatMap { reflogDate(String($0)) }
+        return [reflog ?? modified("HEAD"), modified("index")].compactMap { $0 }.max()
     }
 
     /// "<old> <new> Name <email> 1793402697 -0300\tcommit: …" → the timestamp.
@@ -320,6 +327,65 @@ public enum Worktrees {
         let output = await CommandRunner.run(git, ["-C", worktree.repository, "worktree", "remove", worktree.path],
                                              timeout: .seconds(300))
         return output.status == 0 ? nil : "git refused: \(output.tail)"
+    }
+
+    // MARK: - Automatic removal
+
+    /// A worktree must show no activity for this long before automatic cleanup may remove it.
+    public static let autoRemoveAfter: TimeInterval = 7 * 86_400
+
+    /// Why automatic cleanup must leave this worktree alone, on top of `blockers`. Nobody is there to notice
+    /// a mistake, so anything unknown counts as a reason. Leftover folders and stale records stay manual:
+    /// git can't vouch for the first, and the second may be on a disk that isn't plugged in.
+    public static func reasonsToKeep(_ worktree: Worktree, status: WorktreeStatus, protectedPaths: [String],
+                                     now: Date = Date()) -> [String] {
+        guard !worktree.isOrphan, !worktree.isPrunable else { return ["Not a complete worktree"] }
+        var reasons = status.blockers(for: worktree, protectedPaths: protectedPaths, now: now)
+        if let last = status.lastActivity {
+            if now.timeIntervalSince(last) < autoRemoveAfter { reasons.append("Used in the last 7 days") }
+        } else {
+            reasons.append("Couldn't tell when it was last used")
+        }
+        return reasons
+    }
+
+    /// Removes the worktree if nothing speaks for keeping it, and otherwise returns why it was kept.
+    public static func removeIfIdle(_ worktree: Worktree, protectedPaths: [String], now: Date = Date()) async -> [String] {
+        // Cheap checks first: most worktrees are kept, and this runs unattended.
+        guard !worktree.isOrphan, !worktree.isPrunable else { return ["Not a complete worktree"] }
+        if let last = lastActivity(worktree.path), now.timeIntervalSince(last) < autoRemoveAfter {
+            return ["Used in the last 7 days"]
+        }
+        let status = await status(worktree, processes: RunningProcess.current())
+        let reasons = reasonsToKeep(worktree, status: status, protectedPaths: protectedPaths, now: now)
+        guard reasons.isEmpty else { return reasons }
+        guard let ignored = await unrecoverableIgnoredFiles(worktree) else { return ["Couldn't list ignored files"] }
+        guard ignored.isEmpty else { return ["Has ignored files that exist nowhere else: \(ignored.prefix(3).joined(separator: ", "))"] }
+        return await remove(worktree, protectedPaths: protectedPaths).map { [$0] } ?? []
+    }
+
+    /// Ignored folders and files that tools make again. Anything else (.env, a local database) might not be.
+    static let rebuildableNames: Set<String> = [
+        "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".build", ".next", ".nuxt", ".turbo", ".vite",
+        ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".gradle", "DerivedData",
+        "coverage", "htmlcov", ".coverage", ".eslintcache", ".DS_Store",
+    ]
+    static let rebuildableExtensions: Set<String> = ["pyc", "log", "tsbuildinfo", "egg-info"]
+
+    /// Ignored files that `git worktree remove` would delete for good: not rebuildable, and not identical to
+    /// the copy in the main checkout (as a copied .env is). Nil if git couldn't list them.
+    static func unrecoverableIgnoredFiles(_ worktree: Worktree) async -> [String]? {
+        let output = await CommandRunner.run(git, statusCommand(worktree.path, "--ignored", "-z"), timeout: .seconds(30))
+        guard output.status == 0, !output.timedOut else { return nil }
+        return output.output.split(separator: "\0").compactMap { entry -> String? in
+            guard entry.hasPrefix("!! ") else { return nil }
+            var path = String(entry.dropFirst(3))
+            if path.hasSuffix("/") { path.removeLast() }
+            let name = (path as NSString).lastPathComponent
+            if rebuildableNames.contains(name) || rebuildableExtensions.contains((name as NSString).pathExtension) { return nil }
+            let same = FileManager.default.contentsEqual(atPath: "\(worktree.path)/\(path)", andPath: "\(worktree.repository)/\(path)")
+            return same ? nil : path
+        }
     }
 
     // MARK: - Stopping and forcing

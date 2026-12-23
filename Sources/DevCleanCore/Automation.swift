@@ -41,14 +41,16 @@ public struct NotificationPolicy: Sendable {
 }
 
 public enum AutoCleanMode: String, CaseIterable, Sendable {
-    case off, whenLow, weekly
+    case off, whenLow, everyTwoDays, weekly
 }
 
 public enum AutoCleanPolicy {
     /// Caches that rebuild on their own and never hold work. Simulators, DerivedData (slow rebuilds),
-    /// Playwright browsers, worktrees and large files stay manual.
+    /// Playwright browsers and large files stay manual. Worktrees have their own switch and stricter rules
+    /// (`Worktrees.reasonsToKeep`).
     public static let targetIDs = ["npm", "pip", "homebrew", "bun", "pnpm", "uv"]
     public static let minimumGap: TimeInterval = 24 * 3_600
+    public static let twoDayGap: TimeInterval = 2 * 24 * 3_600
     public static let weeklyGap: TimeInterval = 7 * 24 * 3_600
 
     /// The automatic subset of the catalog. uv's clean uses --force (it otherwise waits on a lock forever),
@@ -62,12 +64,15 @@ public enum AutoCleanPolicy {
     }
 
     public static func isDue(_ mode: AutoCleanMode, lastRun: Date?, now: Date = Date(),
-                             diskFree: UInt64?, minFreeDisk: UInt64) -> Bool {
+                             diskFree: UInt64?, minFreeDisk: UInt64,
+                             conditions: ScanConditions = ScanConditions()) -> Bool {
         let sinceLast = now.timeIntervalSince(lastRun ?? .distantPast)
         switch mode {
         case .off: return false
         case .whenLow: return sinceLast >= minimumGap && (diskFree.map { $0 < minFreeDisk } ?? false)
-        case .weekly: return sinceLast >= weeklyGap
+        // Scheduled runs can wait for a quiet moment; low disk space can't.
+        case .everyTwoDays: return sinceLast >= twoDayGap && !conditions.isBusy
+        case .weekly: return sinceLast >= weeklyGap && !conditions.isBusy
         }
     }
 }

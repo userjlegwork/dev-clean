@@ -91,6 +91,17 @@ import Testing
         #expect(AutoCleanPolicy.isDue(.weekly, lastRun: now - 7 * 86_400, now: now, diskFree: 500 * min, minFreeDisk: min))
     }
 
+    @Test func everyTwoDaysWaitsWhileBusyButLowDiskDoesNot() {
+        let busy = ScanConditions(load: 2)
+        func due(_ mode: AutoCleanMode, hours: Double, _ conditions: ScanConditions = ScanConditions()) -> Bool {
+            AutoCleanPolicy.isDue(mode, lastRun: now - hours * 3_600, now: now, diskFree: 1, minFreeDisk: min, conditions: conditions)
+        }
+        #expect(!due(.everyTwoDays, hours: 47))
+        #expect(due(.everyTwoDays, hours: 48))
+        #expect(!due(.everyTwoDays, hours: 48, busy))
+        #expect(due(.whenLow, hours: 48, busy))
+    }
+
     @Test func onlyRebuildableCachesAndUvWaitsForUv() {
         let catalog = CleanupCatalog.standard(home: "/Users/me", fileExists: { _ in true })
         let targets = AutoCleanPolicy.targets(from: catalog)

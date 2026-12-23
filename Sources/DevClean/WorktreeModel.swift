@@ -46,7 +46,8 @@ final class WorktreeModel {
     }
 
     /// Status first (fast, decides what's removable), then sizes (slow: node_modules has many files).
-    func scan(protectedPaths: [String], staleAfter: TimeInterval) async {
+    /// Worktrees in `knownSizes` aren't measured again.
+    func scan(protectedPaths: [String], staleAfter: TimeInterval, knownSizes: [String: UInt64] = [:]) async {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
@@ -59,9 +60,9 @@ final class WorktreeModel {
         }
         // Codex folders git has forgotten. Found after listing so registered worktrees are never included.
         worktrees += Worktrees.orphans(registered: Set(worktrees.map(\.path)))
-        rows = worktrees.map { WorktreeRow(worktree: $0, blockers: []) }
+        rows = worktrees.map { WorktreeRow(worktree: $0, size: knownSizes[$0.id], blockers: []) }
 
-        await forEach(worktrees, width: 6) { worktree in
+        await forEach(worktrees, width: 3) { worktree in
             (worktree.id, await Worktrees.status(worktree, processes: processes))
         } update: { id, status in
             self.apply(status, to: id, protectedPaths: protectedPaths)
@@ -74,8 +75,8 @@ final class WorktreeModel {
         }.map(\.id))
         sortRows()
 
-        await forEach(worktrees.filter { !$0.isPrunable }, width: 4) { worktree in
-            (worktree.id, DirectorySizer.allocatedSize(of: worktree.path))
+        await forEach(worktrees.filter { !$0.isPrunable && knownSizes[$0.id] == nil }, width: LowPriority.Level.waiting.width) { worktree in
+            (worktree.id, await LowPriority.run(.waiting) { DirectorySizer.allocatedSize(of: worktree.path) })
         } update: { id, size in
             guard let index = self.rows.firstIndex(where: { $0.id == id }) else { return }
             self.rows[index].size = size
@@ -117,8 +118,36 @@ final class WorktreeModel {
         summary = text
 
         let kept = errors
-        await scan(protectedPaths: protectedPaths, staleAfter: staleAfter)
+        // Removing some doesn't change the size of the others.
+        let sizes = Dictionary(rows.compactMap { row in row.size.map { (row.id, $0) } }, uniquingKeysWith: { first, _ in first })
+        await scan(protectedPaths: protectedPaths, staleAfter: staleAfter, knownSizes: sizes)
         errors = kept
+    }
+
+    /// Automatic cleanup: removes only worktrees that `Worktrees.reasonsToKeep` has nothing against, checking
+    /// one at a time. Returns the names of the removed ones.
+    func removeIdle(protectedPaths: [String], diskFree: @MainActor () -> UInt64?) async -> [String] {
+        guard !isScanning, !isRemoving, stopping == nil else { return [] }
+        removing = "automatic"
+        defer { removing = nil }
+
+        var removed: [String] = []
+        for repository in Worktrees.repositories(extra: extraRepositories) {
+            for worktree in await Worktrees.list(repository: repository) {
+                let before = diskFree()
+                guard await Worktrees.removeIfIdle(worktree, protectedPaths: protectedPaths).isEmpty else { continue }
+                removed.append(worktree.displayName())
+                rows.removeAll { $0.id == worktree.id }
+                selected.remove(worktree.id)
+                try? await Task.sleep(for: .seconds(1))
+                let freed = max(Int64(diskFree() ?? 0) - Int64(before ?? 0), 0)
+                log.append(.init(date: Date(), target: "Worktree \(worktree.displayName())",
+                                 action: "Automatic: git worktree remove \(worktree.path)", estimatedBytes: 0,
+                                 result: CleanupResult(targetID: "worktree", succeeded: true, message: "Done",
+                                                       removedItems: 1, freedBytes: freed)))
+            }
+        }
+        return removed
     }
 
     // MARK: - Stop and force

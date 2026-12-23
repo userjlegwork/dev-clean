@@ -82,6 +82,7 @@ public enum CleanupCatalog {
                 detail: "Downloaded npm packages. Re-downloaded when needed.",
                 method: .deleteContents(home + "/.npm/_cacache"),
                 measuredPaths: [home + "/.npm/_cacache"],
+                blockingProcesses: ["npm"],
                 selectedByDefault: true, allowedRoot: home),
             CleanupTarget(
                 id: "pnpm", name: "pnpm store (unused only)",
@@ -103,6 +104,7 @@ public enum CleanupCatalog {
                 detail: "Downloaded Python wheels. Re-downloaded when needed.",
                 method: .deleteContents(home + "/Library/Caches/pip"),
                 measuredPaths: [home + "/Library/Caches/pip"],
+                blockingProcesses: ["pip"],
                 selectedByDefault: true, allowedRoot: home),
             CleanupTarget(
                 id: "homebrew", name: "Homebrew downloads",

@@ -71,6 +71,10 @@ final class SystemMonitor {
     /// Called after every successful poll (notifications and automatic cleanup hang off this).
     var onRefresh: (@MainActor () -> Void)?
 
+    private var lastRefresh = Date.distantPast
+    /// Nobody sees the lists while the dashboard is closed, and reading every process costs CPU.
+    private static let closedInterval: TimeInterval = 30
+
     init(interval: Duration = .seconds(5)) {
         let defaults = UserDefaults.standard
         protectedPaths = defaults.stringArray(forKey: Keys.protectedPaths) ?? DevServerRules.defaultProtectedPaths
@@ -81,13 +85,31 @@ final class SystemMonitor {
 
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                await self?.poll()
                 try? await Task.sleep(for: interval)
+            }
+        }
+        // Opening the dashboard shows fresh numbers right away.
+        _ = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.lastRefresh.timeIntervalSinceNow < -5 else { return }
+                await self.refresh()
             }
         }
     }
 
+    private func poll() async {
+        guard isDashboardVisible || -lastRefresh.timeIntervalSinceNow >= Self.closedInterval else { return }
+        await refresh()
+    }
+
+    /// The popover or the window. The menu-bar icon is a window too, just a short one.
+    private var isDashboardVisible: Bool {
+        NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) && $0.frame.height > 100 }
+    }
+
     func refresh() async {
+        lastRefresh = Date()
         let rules = rules
         let (snapshot, samples, projects, apps) = await Task.detached(priority: .utility) {
             let samples = ProcessScanner.scan()

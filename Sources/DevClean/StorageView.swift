@@ -256,7 +256,7 @@ private struct DiskUsageView: View {
     }
 
     private var footnote: String {
-        var text = "Your home folder, ~/Library split by app, /Applications and Homebrew. Rescanned every 6 hours and when free space drops by 3 GB."
+        var text = "Your home folder, ~/Library split by app, /Applications and Homebrew. Measured again in quiet moments when free space has changed (see Settings)."
         if let base = model.baselineDate { text += " Changes are since \(Format.age(since: base)) ago." }
         return text
     }

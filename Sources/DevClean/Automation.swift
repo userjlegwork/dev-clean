@@ -17,9 +17,13 @@ final class Automation {
     var autoCleanMode: AutoCleanMode {
         didSet {
             defaults.set(autoCleanMode.rawValue, forKey: Keys.autoCleanMode)
-            // Weekly counts from when it was switched on, not from never.
-            if autoCleanMode == .weekly, lastAutoClean == nil { lastAutoClean = Date() }
+            // A schedule counts from when it was switched on, not from never.
+            if autoCleanMode == .everyTwoDays || autoCleanMode == .weekly, lastAutoClean == nil { lastAutoClean = Date() }
         }
+    }
+    /// Automatic cleanup also removes idle worktrees (see `Worktrees.reasonsToKeep`).
+    var autoCleanWorktrees: Bool {
+        didSet { defaults.set(autoCleanWorktrees, forKey: Keys.autoCleanWorktrees) }
     }
     private(set) var lastAutoClean: Date? {
         didSet { defaults.set(lastAutoClean, forKey: Keys.lastAutoClean) }
@@ -44,6 +48,7 @@ final class Automation {
     private enum Keys {
         static let notifications = "notificationsEnabled"
         static let autoCleanMode = "autoCleanMode"
+        static let autoCleanWorktrees = "autoCleanWorktrees"
         static let lastAutoClean = "lastAutoClean"
         static let lastAutoCleanResult = "lastAutoCleanResult"
         static let history = "notificationHistory"
@@ -52,6 +57,7 @@ final class Automation {
     init() {
         notificationsEnabled = defaults.object(forKey: Keys.notifications) as? Bool ?? true
         autoCleanMode = AutoCleanMode(rawValue: defaults.string(forKey: Keys.autoCleanMode) ?? "") ?? .off
+        autoCleanWorktrees = defaults.bool(forKey: Keys.autoCleanWorktrees)
         lastAutoClean = defaults.object(forKey: Keys.lastAutoClean) as? Date
         lastAutoCleanResult = defaults.string(forKey: Keys.lastAutoCleanResult)
         history = (defaults.data(forKey: Keys.history))
@@ -68,7 +74,8 @@ final class Automation {
         guard now.timeIntervalSince(lastAutoCleanCheck ?? .distantPast) >= 600 else { return }
         lastAutoCleanCheck = now
         if AutoCleanPolicy.isDue(autoCleanMode, lastRun: lastAutoClean, now: now,
-                                 diskFree: monitor.system?.disk.free, minFreeDisk: thresholds.minFreeDisk) {
+                                 diskFree: monitor.system?.disk.free, minFreeDisk: thresholds.minFreeDisk,
+                                 conditions: .current()) {
             Task { await runAutoClean(monitor: monitor, storage: storage) }
         }
     }
@@ -83,17 +90,27 @@ final class Automation {
         // Skip what's blocked right now (Homebrew mid-install, uv running) instead of reporting failures.
         let runnable = targets.filter { CleanupRunner.plan($0, running: running).canRun }
         lastAutoClean = Date()
-        guard let outcome = await storage.clean(runnable, automatic: true, diskFree: { monitor.liveDiskFree() }) else {
+        let start = monitor.liveDiskFree()
+        let outcome = await storage.clean(runnable, automatic: true, diskFree: { monitor.liveDiskFree() })
+        let worktrees = autoCleanWorktrees
+            ? await storage.worktrees.removeIdle(protectedPaths: monitor.protectedPaths, diskFree: { monitor.liveDiskFree() })
+            : []
+        guard outcome != nil || !worktrees.isEmpty else {
             lastAutoCleanResult = runnable.isEmpty ? "Nothing to clean: every cache was in use" : nil
             return
         }
 
+        let freed = max(Int64(monitor.liveDiskFree() ?? 0) - Int64(start ?? 0), 0)
+        var cleaned = outcome == nil ? [] : runnable.map(\.name)
+        if !worktrees.isEmpty {
+            cleaned.append("\(worktrees.count) idle worktree\(worktrees.count == 1 ? "" : "s") (\(worktrees.joined(separator: ", ")))")
+        }
         let skipped = targets.count - runnable.count
-        var text = "Freed \(Format.disk(outcome.freed)) from \(runnable.map(\.name).joined(separator: ", "))."
+        var text = "Freed \(Format.disk(UInt64(freed))) from \(cleaned.joined(separator: ", "))."
         if skipped > 0 { text += " Skipped \(skipped) in use." }
-        if outcome.failures > 0 { text += " \(outcome.failures) failed; see the log." }
+        if let failures = outcome?.failures, failures > 0 { text += " \(failures) failed; see the log." }
         lastAutoCleanResult = text
-        post(id: "auto-clean", title: "DevClean cleaned caches", body: text, tab: "storage")
+        post(id: "auto-clean", title: "DevClean cleaned up", body: text, tab: "storage")
         await monitor.refresh()
     }
 

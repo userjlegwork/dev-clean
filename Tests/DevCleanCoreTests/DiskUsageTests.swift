@@ -51,6 +51,14 @@ private final class TempHome {
         #expect(Growth.duration(growth[0].interval) == "1h")
     }
 
+    @Test func splittingAFolderIsNotGrowth() {
+        let base = snap(0, ["/h/.codex": 14 * GB])
+        let latest = snap(60, ["/h/.codex/worktrees": 13 * GB, "/h/new": 5 * GB])
+        #expect(Growth.detect(latest: latest, history: [base]).map(\.path) == ["/h/new"])
+        #expect(Growth.before("/h/.codex/worktrees", in: base) == nil)
+        #expect(Growth.before("/h/.codexes", in: base) == 0)
+    }
+
     @Test func ignoresSmallGrowthAndShrinking() {
         let base = snap(0, ["/h/a": 10 * GB, "/h/b": 10 * GB])
         let latest = snap(60, ["/h/a": 12 * GB, "/h/b": 2 * GB])
@@ -79,7 +87,27 @@ private final class TempHome {
         #expect(Growth.shouldScan(now: at(60), free: 42 * GB, last: last, launched: launched))
         // A big drop right after a scan waits for the minimum interval.
         #expect(!Growth.shouldScan(now: at(5), free: 42 * GB, last: last, launched: launched))
-        #expect(Growth.shouldScan(now: at(6 * 60), free: 61 * GB, last: last, launched: launched))
+        #expect(!Growth.shouldScan(now: at(45), free: 42 * GB, last: last, launched: launched))
+        // Routine refresh: only if something changed, but at least once a day.
+        #expect(!Growth.shouldScan(now: at(6 * 60), free: 61 * GB, last: last, launched: launched))
+        #expect(Growth.shouldScan(now: at(6 * 60), free: 63 * GB, last: last, launched: launched))
+        #expect(Growth.shouldScan(now: at(20 * 60), free: 61 * GB, last: last, launched: launched))
+    }
+
+    @Test func scansWaitForAGoodMoment() {
+        let last = snap(0, free: 61 * GB, [:])
+        func scans(_ hours: Double, free: UInt64, _ conditions: ScanConditions) -> Bool {
+            Growth.shouldScan(now: start + hours * 3_600, free: free, last: last, launched: start, conditions: conditions)
+        }
+        let battery = ScanConditions(onBattery: true)
+        #expect(!scans(24, free: 61 * GB, battery))
+        #expect(scans(2, free: 42 * GB, battery)) // something is eating the disk: worth it on battery
+        for busy in [ScanConditions(load: 0.9), ScanConditions(lowPowerMode: true), ScanConditions(isHot: true)] {
+            #expect(!scans(24, free: 61 * GB, busy))
+            #expect(!scans(2, free: 42 * GB, busy))
+        }
+        #expect(!Growth.shouldScan(now: start + 600, free: 1, last: nil, launched: start, conditions: battery))
+        #expect(ScanConditions.current().load >= 0)
     }
 
     @Test func growthBecomesAWarningInsight() {
@@ -101,13 +129,13 @@ private final class TempHome {
 @Suite struct DiskUsageTests {
     @Test func foldersSplitLibraryAndSkipOtherAppsSandboxes() throws {
         let home = try TempHome()
-        for folder in [".codex", "Downloads", "Library/Caches/Google", "Library/Application Support/Claude",
+        for folder in [".codex/worktrees", ".codex/sessions", "Downloads", "Library/Caches/Google", "Library/Application Support/Claude",
                        "Library/Containers/com.docker.docker", "Library/CloudStorage/Pixel", "Library/Android"] {
             try home.mkdir(folder)
         }
         try home.write("loose-file.txt")
         let folders = DiskUsage.folders(home: home.path, extra: []).map { String($0.dropFirst(home.path.count + 1)) }
-        #expect(Set(folders) == [".codex", "Downloads", "Library/Android", "Library/Caches/Google",
+        #expect(Set(folders) == [".codex/worktrees", ".codex/sessions", "Downloads", "Library/Android", "Library/Caches/Google",
                                  "Library/Application Support/Claude"])
     }
 
@@ -186,6 +214,11 @@ private final class TempHome {
         try home.age(".codex/worktrees/gone", by: 3 * 86_400)
         let old = await Worktrees.status(gone, processes: [])
         #expect(old.blockers(for: gone).isEmpty)
+
+        // Recent work counts however deep it is.
+        try home.write(".codex/worktrees/gone/app/src/a/b/c/d/new.ts")
+        #expect(await Worktrees.status(gone, processes: []).blockers(for: gone) == ["Changed in the last day"])
+        try home.age(".codex/worktrees/gone", by: 3 * 86_400)
 
         let busy = await Worktrees.status(gone, processes: [
             RunningProcess(pid: 1, name: "node", workingDirectory: gone.path + "/app", executablePath: nil)])

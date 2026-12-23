@@ -14,8 +14,7 @@ struct DiskUsageRow: Identifiable {
 }
 
 /// Sizes the big folders now and then, keeps a short history on disk, and reports what grew fast.
-/// Scans are slow, so they run in the background: a baseline shortly after launch, every few hours,
-/// and early when free space drops (see `Growth.shouldScan`).
+/// Scans are slow, so they run at background priority, at moments picked by `Growth.shouldScan`.
 @MainActor
 @Observable
 final class DiskUsageModel {
@@ -23,6 +22,10 @@ final class DiskUsageModel {
     private(set) var isScanning = false
     private(set) var growth: [FolderGrowth] = []
     private(set) var saveError: String?
+    /// Off: scan only on Rescan. Growth warnings need the background scans, so they stop too.
+    var scansInBackground: Bool {
+        didSet { UserDefaults.standard.set(scansInBackground, forKey: "scansInBackground") }
+    }
 
     /// Receives the growth found by each scan (the monitor turns it into an insight).
     var onScan: (@MainActor ([FolderGrowth]) -> Void)? {
@@ -36,6 +39,7 @@ final class DiskUsageModel {
 
     init(url: URL = UsageHistory.standardURL) {
         self.url = url
+        scansInBackground = UserDefaults.standard.object(forKey: "scansInBackground") as? Bool ?? true
         history = UsageHistory.trimmed(UsageHistory.load(from: url))
         // Growth found shortly before a relaunch still counts.
         if let latest, Date().timeIntervalSince(latest.date) < 6 * 3_600 {
@@ -45,20 +49,20 @@ final class DiskUsageModel {
 
     /// Called after each poll; starts a scan when one is due.
     func check(diskFree: UInt64?) {
-        guard !isScanning, Growth.shouldScan(now: Date(), free: diskFree, last: latest, launched: launched) else { return }
-        Task { await scan() }
+        guard scansInBackground, !isScanning,
+              Growth.shouldScan(now: Date(), free: diskFree, last: latest, launched: launched, conditions: .current()) else { return }
+        Task { await scan(.background) }
     }
 
-    func scan() async {
+    func scan(_ level: LowPriority.Level = .waiting) async {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
 
-        let snapshot = await Task.detached(priority: .utility) {
-            await DiskUsage.scan(DiskUsage.folders()) {
-                (try? SystemMetrics.disk(volume: URL(fileURLWithPath: "/")))?.free
-            }
-        }.value
+        let folders = await LowPriority.run(level) { DiskUsage.folders() }
+        let snapshot = await DiskUsage.scan(folders, level: level) {
+            (try? SystemMetrics.disk(volume: URL(fileURLWithPath: "/")))?.free
+        }
 
         growth = Growth.detect(latest: snapshot, history: history)
         history = UsageHistory.trimmed(history + [snapshot])
@@ -77,7 +81,7 @@ final class DiskUsageModel {
         let base = Growth.baseline(for: latest, in: history)
         return latest.folders.sorted { $0.value > $1.value }.prefix(limit).map { path, bytes in
             DiskUsageRow(path: path, bytes: bytes,
-                         change: base.map { Int64(bytes) - Int64($0.folders[path] ?? 0) },
+                         change: base.flatMap { Growth.before(path, in: $0) }.map { Int64(bytes) - Int64($0) },
                          kind: DiskUsage.kind(of: path), hint: DiskUsage.hint(for: path))
         }
     }
