@@ -26,6 +26,11 @@ needs the bundled app.
   servers and groups them by git checkout (or Postgres data dir);
   `ProcessStopper` sends SIGTERM (SIGINT for Postgres), waits, then SIGKILLs,
   re-checking each PID's start time so a reused PID is never hit.
+  `StopPlanner` decides what the ✕ on a "Top memory" row may stop: never macOS
+  itself, DevClean, or servers in protected folders and their children. Apps
+  are asked to quit normally (so they can offer to save) and other processes
+  get their stop signal; nothing is killed unless you then click Force stop,
+  offered for 2 minutes on a row that didn't exit.
 - `Sources/DevClean`: SwiftUI `MenuBarExtra`, polling every 5 s. Protected
   folders and the stale cutoff are stored in `UserDefaults`.
 - `Support/Info.plist`: bundle metadata (`LSUIElement`, so no Dock icon).
@@ -123,6 +128,7 @@ would break shows up before a release.
 | M4 | Worktree cleanup with safety checks (dirty, unpushed, in use, iCloud) and large-file finder | done |
 | M5 | Notifications and scheduled safe cleanup | done |
 | M6 | Developer ID signing and notarization | scripted; first signed release needs a Developer ID |
+| M7 | Quit or force stop apps and processes from Top memory | done |
 
 Space freed should be reported from free-space before/after, not file sizes:
 APFS clones mean deleting a cache can free much less than its size (clearing

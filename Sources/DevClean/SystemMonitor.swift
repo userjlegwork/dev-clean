@@ -1,3 +1,4 @@
+import AppKit
 import DevCleanCore
 import Foundation
 import Observation
@@ -22,6 +23,20 @@ final class SystemMonitor {
     /// Single instances currently being stopped.
     private(set) var stoppingInstances: Set<Int32> = []
     private(set) var lastStopSummary: String?
+
+    /// "Top memory" rows being stopped, by row ID.
+    private(set) var stoppingRows: Set<String> = []
+    /// Rows that were asked to stop and didn't, so they offer Force stop.
+    private(set) var stubborn: [String: StubbornRow] = [:]
+    private var planner = StopPlanner(samples: [], projects: [])
+
+    struct StubbornRow {
+        /// Everything Force stop would kill.
+        var targets: [StopTarget]
+        /// The processes that were asked to exit.
+        var waitingFor: [StopTarget]
+        var since = Date()
+    }
 
     var protectedPaths: [String] {
         didSet { UserDefaults.standard.set(protectedPaths, forKey: Keys.protectedPaths) }
@@ -73,6 +88,12 @@ final class SystemMonitor {
         processes = samples.sorted { $0.footprint > $1.footprint }
         apps = ProcessScanner.group(samples)
         self.projects = projects
+        planner = StopPlanner(samples: samples, projects: projects)
+        // Force stop is only offered for a while: if you cancelled the quit to keep working, one click
+        // shouldn't be able to kill the app an hour later.
+        stubborn = stubborn.filter { _, row in
+            row.since.timeIntervalSinceNow > -120 && row.waitingFor.contains(where: ProcessStopper.isRunning)
+        }
         switch snapshot {
         case .success(let system):
             self.system = system
@@ -113,6 +134,43 @@ final class SystemMonitor {
 
         let report = await ProcessStopper.stop(instance.stopTargets)
         lastStopSummary = "\(instance.label) in \(project.displayName()): \(report.summary)"
+        await refresh()
+    }
+
+    func stopPlan(for pids: [Int32]) -> StopPlan { planner.plan(for: pids) }
+
+    /// Asks a "Top memory" row to exit: apps quit as if from their menu, so they can offer to save, and
+    /// everything else gets its stop signal. Never kills; a row that stays is marked for `forceStop`.
+    func stop(row id: String, pids: [Int32]) async {
+        let plan = planner.plan(for: pids)
+        guard !plan.targets.isEmpty, stoppingRows.insert(id).inserted else { return }
+        defer { stoppingRows.remove(id) }
+
+        // Checked against the start time, so a PID reused since the last poll isn't told to quit.
+        let apps = plan.targets
+            .filter { plan.appPIDs.contains($0.pid) && ProcessStopper.isRunning($0) }
+            .compactMap { target in NSRunningApplication(processIdentifier: target.pid).map { (target, $0) } }
+        let remaining: [StopTarget]
+        if apps.isEmpty {
+            let failed = await ProcessStopper.stop(plan.targets, escalate: false).failed
+            remaining = plan.targets.filter { failed.contains($0.pid) }
+        } else {
+            for (_, app) in apps { app.terminate() }
+            remaining = await ProcessStopper.stillRunning(apps.map { $0.0 }, within: .seconds(10))
+        }
+        stubborn[id] = remaining.isEmpty ? nil : StubbornRow(targets: apps.isEmpty ? remaining : plan.targets, waitingFor: remaining)
+        await refresh()
+    }
+
+    /// Kills what `stop(row:pids:)` left running, minus anything protected since.
+    func forceStop(row id: String) async {
+        guard let row = stubborn[id], stoppingRows.insert(id).inserted else { return }
+        defer { stoppingRows.remove(id) }
+
+        let allowed = Set(planner.plan(for: row.targets.map(\.pid)).targets.map(\.pid))
+        let targets = row.targets.filter { allowed.contains($0.pid) }
+            .map { StopTarget(pid: $0.pid, startTime: $0.startTime, signal: SIGKILL) }
+        _ = await ProcessStopper.stop(targets, escalate: false, grace: .seconds(2))
         await refresh()
     }
 

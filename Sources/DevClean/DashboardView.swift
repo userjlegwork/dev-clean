@@ -137,13 +137,15 @@ struct DashboardView: View {
 
             if showProcesses {
                 ForEach(monitor.processes.prefix(10)) { process in
-                    ConsumerRow(name: process.name,
+                    ConsumerRow(monitor: monitor, id: "pid:\(process.pid)", pids: [process.pid],
+                                name: process.name,
                                 detail: process.startTime.map { "pid \(process.pid) · \(Format.age(since: $0))" } ?? "pid \(process.pid)",
                                 bytes: process.footprint)
                 }
             } else {
                 ForEach(monitor.apps.prefix(10)) { app in
-                    ConsumerRow(name: app.name,
+                    ConsumerRow(monitor: monitor, id: "app:\(app.name)", pids: app.pids,
+                                name: app.name,
                                 detail: app.processCount == 1 ? "1 process" : "\(app.processCount) processes",
                                 bytes: app.footprint)
                 }
@@ -211,6 +213,9 @@ private struct InsightRow: View {
 }
 
 private struct ConsumerRow: View {
+    let monitor: SystemMonitor
+    let id: String
+    let pids: [Int32]
     let name: String
     let detail: String
     let bytes: UInt64
@@ -219,12 +224,65 @@ private struct ConsumerRow: View {
         HStack {
             VStack(alignment: .leading, spacing: 0) {
                 Text(name).lineLimit(1).truncationMode(.middle)
-                Text(detail).font(.caption2).foregroundStyle(.secondary)
+                Text(isStubborn ? "Still running, may need to save" : detail)
+                    .font(.caption2).foregroundStyle(isStubborn ? .orange : .secondary)
+                    .lineLimit(1)
             }
             Spacer()
             Text(Format.memory(bytes)).monospacedDigit()
+            stopControl.frame(minWidth: 18, alignment: .trailing)
         }
         .font(.callout)
+        // Disarm on its own, so a row clicked earlier doesn't stop on a single click later.
+        .task(id: confirm) {
+            guard confirm, (try? await Task.sleep(for: .seconds(5))) != nil else { return }
+            confirm = false
+        }
+    }
+
+    @State private var confirm = false
+    private var isStubborn: Bool { monitor.stubborn[id] != nil }
+
+    /// ✕, then "Quit?" to confirm, then "Force stop" only if it didn't exit.
+    @ViewBuilder
+    private var stopControl: some View {
+        let plan = monitor.stopPlan(for: pids)
+        if monitor.stoppingRows.contains(id) {
+            ProgressView().controlSize(.mini)
+        } else if isStubborn {
+            Button("Force stop") { Task { await monitor.forceStop(row: id) } }
+                .buttonStyle(.borderedProminent).tint(.red).controlSize(.small)
+                .help("Kills \(name) now. Unsaved work is lost.")
+        } else if plan.targets.isEmpty {
+            if plan.protectedCount > 0 {
+                Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary)
+                    .help("Runs in a protected folder (see Servers).")
+            } else {
+                Color.clear.frame(width: 18, height: 1)
+            }
+        } else if confirm {
+            Button(confirmLabel(plan)) {
+                confirm = false
+                Task { await monitor.stop(row: id, pids: pids) }
+            }
+            .buttonStyle(.borderedProminent).tint(.red).controlSize(.small)
+            .help(stopHelp(plan))
+        } else {
+            Button { confirm = true } label: { Image(systemName: "xmark.circle") }
+                .buttonStyle(.borderless).foregroundStyle(.secondary)
+                .help(stopHelp(plan))
+                .accessibilityLabel("Stop \(name)")
+        }
+    }
+
+    private func confirmLabel(_ plan: StopPlan) -> String {
+        if plan.isApp { return "Quit?" }
+        return plan.targets.count == 1 ? "Stop?" : "Stop \(plan.targets.count)?"
+    }
+
+    private func stopHelp(_ plan: StopPlan) -> String {
+        let action = plan.isApp ? "Quit \(name)" : "Stop \(name)"
+        return plan.protectedCount == 0 ? action : "\(action), except \(plan.protectedCount) in protected folders"
     }
 }
 

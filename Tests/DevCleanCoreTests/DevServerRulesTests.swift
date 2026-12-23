@@ -105,6 +105,19 @@ private func server(pid: Int32, root: String, startedDaysAgo days: Double, prote
         #expect(report.failed.isEmpty)
     }
 
+    @Test func withoutEscalationItKeepsRunningUntilForced() async throws {
+        let process = try spawn("trap '' TERM; exec sleep 60")
+        try await Task.sleep(for: .milliseconds(200))
+        var target = target(process)
+        let polite = await ProcessStopper.stop([target], escalate: false, grace: .milliseconds(500), poll: .milliseconds(50))
+        #expect(polite.failed == [target.pid])
+        #expect(ProcessStopper.isRunning(target))
+
+        target.signal = SIGKILL
+        let forced = await ProcessStopper.stop([target], escalate: false, grace: .seconds(2), poll: .milliseconds(50))
+        #expect(forced.stopped == [target.pid])
+    }
+
     @Test func scanThenStopFakeDjangoProject() async throws {
         let project = FileManager.default.temporaryDirectory.appendingPathComponent("devclean-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: project.appendingPathComponent(".git"), withIntermediateDirectories: true)

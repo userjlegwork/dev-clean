@@ -32,7 +32,8 @@ public struct StopReport: Sendable, Equatable {
 
 public enum ProcessStopper {
     /// Sends each target its signal, waits up to `grace` for it to exit, then SIGKILLs whatever is left.
-    public static func stop(_ targets: [StopTarget], grace: Duration = .seconds(5),
+    /// With `escalate` off, whatever is left keeps running and is reported as failed.
+    public static func stop(_ targets: [StopTarget], escalate: Bool = true, grace: Duration = .seconds(5),
                             poll: Duration = .milliseconds(250)) async -> StopReport {
         var report = StopReport()
         var signalled: [StopTarget] = []
@@ -54,6 +55,11 @@ public enum ProcessStopper {
         let survivors = await stillRunning(signalled, within: grace, poll: poll)
         report.stopped += signalled.filter { !survivors.contains($0) }.map(\.pid)
 
+        guard escalate else {
+            report.failed += survivors.map(\.pid)
+            return report
+        }
+
         for target in survivors where isRunning(target) {
             kill(target.pid, SIGKILL)
         }
@@ -63,11 +69,13 @@ public enum ProcessStopper {
         return report
     }
 
-    static func isRunning(_ target: StopTarget) -> Bool {
+    public static func isRunning(_ target: StopTarget) -> Bool {
         ProcessScanner.isRunning(pid: target.pid, startedAt: target.startTime)
     }
 
-    static func stillRunning(_ targets: [StopTarget], within timeout: Duration, poll: Duration) async -> [StopTarget] {
+    /// Waits up to `timeout` and returns the targets that haven't exited.
+    public static func stillRunning(_ targets: [StopTarget], within timeout: Duration,
+                                    poll: Duration = .milliseconds(250)) async -> [StopTarget] {
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         var alive = targets.filter(isRunning)
