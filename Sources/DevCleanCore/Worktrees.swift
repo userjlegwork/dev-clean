@@ -141,7 +141,8 @@ public enum Worktrees {
 
     /// Git can't say what changed in an orphan, so its status is the newest file date,
     /// processes inside, and, for any full clone in it (a `.git` folder), uncommitted and unpushed work.
-    static func orphanStatus(_ orphan: Worktree, processes: [RunningProcess]) async -> WorktreeStatus {
+    static func orphanStatus(_ orphan: Worktree, processes: [RunningProcess],
+                             level: LowPriority.Level = .waiting) async -> WorktreeStatus {
         var status = WorktreeStatus(processes: processesInside(orphan.path, processes))
         let fm = FileManager.default
         // First: walking offloaded folders would download them.
@@ -149,7 +150,7 @@ public enum Worktrees {
             status.error = "Files are offloaded to iCloud, so changes can't be checked"
             return status
         }
-        status.lastActivity = await LowPriority.run(.waiting) { newestModification(orphan.path) }
+        status.lastActivity = await LowPriority.run(level) { newestModification(orphan.path) }
         for name in orphan.contents {
             let path = "\(orphan.path)/\(name)"
             var isDirectory: ObjCBool = false
@@ -238,8 +239,9 @@ public enum Worktrees {
     // MARK: - Status
 
     /// Reads everything `blockers` needs. `processes` maps a running process label to its cwd and executable.
-    public static func status(_ worktree: Worktree, processes: [RunningProcess]) async -> WorktreeStatus {
-        if worktree.isOrphan { return await orphanStatus(worktree, processes: processes) }
+    public static func status(_ worktree: Worktree, processes: [RunningProcess],
+                              level: LowPriority.Level = .waiting) async -> WorktreeStatus {
+        if worktree.isOrphan { return await orphanStatus(worktree, processes: processes, level: level) }
         guard !worktree.isPrunable else { return WorktreeStatus() }
         var activity = lastActivity(worktree.path)
 
@@ -247,7 +249,7 @@ public enum Worktrees {
         if hasOfflineFiles(worktree.path) {
             return WorktreeStatus(lastActivity: activity, error: "Files are offloaded to iCloud, so changes can't be checked")
         }
-        let edited = await LowPriority.run(.waiting) { newestModification(worktree.path) }
+        let edited = await LowPriority.run(level) { newestModification(worktree.path) }
         activity = [activity, edited].compactMap { $0 }.max()
 
         let changes = await CommandRunner.run(git, statusCommand(worktree.path), timeout: .seconds(30))
@@ -357,11 +359,18 @@ public enum Worktrees {
             return ["Used in the last 7 days"]
         }
         let status = await status(worktree, processes: RunningProcess.current())
+        let reasons = await keepReasons(worktree, status: status, protectedPaths: protectedPaths, now: now)
+        guard reasons.isEmpty else { return reasons }
+        return await remove(worktree, protectedPaths: protectedPaths).map { [$0] } ?? []
+    }
+
+    /// `reasonsToKeep`, plus ignored files that would be lost for good.
+    public static func keepReasons(_ worktree: Worktree, status: WorktreeStatus, protectedPaths: [String],
+                                   now: Date = Date()) async -> [String] {
         let reasons = reasonsToKeep(worktree, status: status, protectedPaths: protectedPaths, now: now)
         guard reasons.isEmpty else { return reasons }
         guard let ignored = await unrecoverableIgnoredFiles(worktree) else { return ["Couldn't list ignored files"] }
-        guard ignored.isEmpty else { return ["Has ignored files that exist nowhere else: \(ignored.prefix(3).joined(separator: ", "))"] }
-        return await remove(worktree, protectedPaths: protectedPaths).map { [$0] } ?? []
+        return ignored.isEmpty ? [] : ["Has ignored files that exist nowhere else: \(ignored.prefix(3).joined(separator: ", "))"]
     }
 
     /// Ignored folders and files that tools make again. Anything else (.env, a local database) might not be.

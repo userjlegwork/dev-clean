@@ -23,6 +23,8 @@ final class WorktreeModel {
     private(set) var isScanning = false
     private(set) var lastScan: Date?
     var selected: Set<String> = []
+    /// Worktrees "Free up space" may remove: they pass the stricter checks of automatic cleanup.
+    private(set) var idle: Set<String> = []
 
     private(set) var removing: String?
     private(set) var stopping: String?
@@ -47,7 +49,8 @@ final class WorktreeModel {
 
     /// Status first (fast, decides what's removable), then sizes (slow: node_modules has many files).
     /// Worktrees in `knownSizes` aren't measured again.
-    func scan(protectedPaths: [String], staleAfter: TimeInterval, knownSizes: [String: UInt64] = [:]) async {
+    func scan(protectedPaths: [String], staleAfter: TimeInterval, knownSizes: [String: UInt64] = [:],
+              level: LowPriority.Level = .waiting) async {
         guard !isScanning else { return }
         isScanning = true
         defer { isScanning = false }
@@ -62,8 +65,8 @@ final class WorktreeModel {
         worktrees += Worktrees.orphans(registered: Set(worktrees.map(\.path)))
         rows = worktrees.map { WorktreeRow(worktree: $0, size: knownSizes[$0.id], blockers: []) }
 
-        await forEach(worktrees, width: 3) { worktree in
-            (worktree.id, await Worktrees.status(worktree, processes: processes))
+        await forEach(worktrees, width: level == .waiting ? 3 : 1) { worktree in
+            (worktree.id, await Worktrees.status(worktree, processes: processes, level: level))
         } update: { id, status in
             self.apply(status, to: id, protectedPaths: protectedPaths)
         }
@@ -75,8 +78,16 @@ final class WorktreeModel {
         }.map(\.id))
         sortRows()
 
-        await forEach(worktrees.filter { !$0.isPrunable && knownSizes[$0.id] == nil }, width: LowPriority.Level.waiting.width) { worktree in
-            (worktree.id, await LowPriority.run(.waiting) { DirectorySizer.allocatedSize(of: worktree.path) })
+        var idle: Set<String> = []
+        for row in rows {
+            guard let status = row.status,
+                  await Worktrees.keepReasons(row.worktree, status: status, protectedPaths: protectedPaths).isEmpty else { continue }
+            idle.insert(row.id)
+        }
+        self.idle = idle
+
+        await forEach(worktrees.filter { !$0.isPrunable && knownSizes[$0.id] == nil }, width: level.width) { worktree in
+            (worktree.id, await LowPriority.run(level) { DirectorySizer.allocatedSize(of: worktree.path) })
         } update: { id, size in
             guard let index = self.rows.firstIndex(where: { $0.id == id }) else { return }
             self.rows[index].size = size
@@ -125,24 +136,25 @@ final class WorktreeModel {
     }
 
     /// Automatic cleanup: removes only worktrees that `Worktrees.reasonsToKeep` has nothing against, checking
-    /// one at a time. Returns the names of the removed ones.
-    func removeIdle(protectedPaths: [String], diskFree: @MainActor () -> UInt64?) async -> [String] {
+    /// one at a time. Returns the names of the removed ones. `only`: just these, picked by the user in "Free up space".
+    func removeIdle(protectedPaths: [String], only: Set<String>? = nil, diskFree: @MainActor () -> UInt64?) async -> [String] {
         guard !isScanning, !isRemoving, stopping == nil else { return [] }
         removing = "automatic"
         defer { removing = nil }
 
         var removed: [String] = []
         for repository in Worktrees.repositories(extra: extraRepositories) {
-            for worktree in await Worktrees.list(repository: repository) {
+            for worktree in await Worktrees.list(repository: repository) where only?.contains(worktree.id) ?? true {
                 let before = diskFree()
                 guard await Worktrees.removeIfIdle(worktree, protectedPaths: protectedPaths).isEmpty else { continue }
                 removed.append(worktree.displayName())
                 rows.removeAll { $0.id == worktree.id }
                 selected.remove(worktree.id)
+                idle.remove(worktree.id)
                 try? await Task.sleep(for: .seconds(1))
                 let freed = max(Int64(diskFree() ?? 0) - Int64(before ?? 0), 0)
                 log.append(.init(date: Date(), target: "Worktree \(worktree.displayName())",
-                                 action: "Automatic: git worktree remove \(worktree.path)", estimatedBytes: 0,
+                                 action: (only == nil ? "Automatic: " : "") + "git worktree remove \(worktree.path)", estimatedBytes: 0,
                                  result: CleanupResult(targetID: "worktree", succeeded: true, message: "Done",
                                                        removedItems: 1, freedBytes: freed)))
             }

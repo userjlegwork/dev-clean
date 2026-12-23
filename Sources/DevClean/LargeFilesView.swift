@@ -39,7 +39,7 @@ struct LargeFilesView: View {
             Text("Files go to the Trash, so nothing is lost until you empty it. Phone and iCloud folders, worktrees and simulators are left out.")
                 .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
         }
-        .task { if model.lastScan == nil { await model.scan() } }
+        .task { if ScanAge.isOutdated(model.lastScan) { await model.scan() } }
     }
 
     private var header: some View {

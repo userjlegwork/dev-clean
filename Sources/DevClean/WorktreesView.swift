@@ -48,7 +48,7 @@ struct WorktreesView: View {
 
             actions
         }
-        .task { if model.lastScan == nil { await rescan() } }
+        .task { if ScanAge.isOutdated(model.lastScan) { await rescan() } }
     }
 
     private func rescan() async {

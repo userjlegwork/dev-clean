@@ -104,7 +104,7 @@ final class SystemMonitor {
     }
 
     /// The popover or the window. The menu-bar icon is a window too, just a short one.
-    private var isDashboardVisible: Bool {
+    var isDashboardVisible: Bool {
         NSApplication.shared.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) && $0.frame.height > 100 }
     }
 

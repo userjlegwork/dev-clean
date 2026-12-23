@@ -27,6 +27,63 @@ final class StorageModel {
     var isRunning: Bool { runningTarget != nil }
     var selectedEstimate: UInt64 { selected.reduce(0) { $0 + (sizes[$1] ?? 0) } }
 
+    // MARK: - Free up space
+
+    private var isMeasuring = false
+    /// Anything still being measured would leave the total short.
+    var isChecking: Bool { isMeasuring || !sizing.isEmpty || worktrees.isScanning }
+    private(set) var isFreeingUp = false
+    private(set) var freeUpResult: String?
+    private let launched = Date()
+
+    /// Caches and worktrees have both been looked at.
+    var hasChecked: Bool { lastScan != nil && worktrees.lastScan != nil }
+
+    var freeUpPlan: FreeUpPlan {
+        FreeUpPlan(targets: targets, selected: selected, sizes: sizes, plans: plans,
+                   worktrees: worktrees.rows.filter { worktrees.idle.contains($0.id) }
+                       .map { .init(id: $0.id, name: $0.worktree.displayName(), bytes: $0.size) })
+    }
+
+    /// Measures what "Free up space" can offer.
+    func check(_ level: LowPriority.Level, protectedPaths: [String], staleAfter: TimeInterval) async {
+        guard !isChecking, !isRunning, !worktrees.isRemoving else { return }
+        isMeasuring = true
+        defer { isMeasuring = false }
+        await scan(level)
+        await worktrees.scan(protectedPaths: protectedPaths, staleAfter: staleAfter, level: level)
+        freeUpResult = nil
+    }
+
+    /// Called after each poll: once a day, while the Mac is idle and nobody is looking (a rescan resets ticks).
+    func checkIfDue(monitor: SystemMonitor) {
+        guard diskUsage.scansInBackground, !diskUsage.isScanning, !isChecking, !isFreeingUp,
+              Date().timeIntervalSince(launched) >= 300,
+              ScanAge.isOutdated(lastScan) || ScanAge.isOutdated(worktrees.lastScan),
+              !monitor.isDashboardVisible, ScanConditions.current().isIdle else { return }
+        Task { await check(.background, protectedPaths: monitor.protectedPaths, staleAfter: monitor.rules.staleAfter) }
+    }
+
+    /// Removes what `plan` lists. Every item is checked again right before it goes.
+    func freeUp(_ plan: FreeUpPlan, protectedPaths: [String], diskFree: @escaping @MainActor () -> UInt64?) async {
+        guard !isFreeingUp, !isRunning, !isChecking else { return }
+        isFreeingUp = true
+        defer { isFreeingUp = false }
+
+        let start = diskFree()
+        let caches = Set(plan.caches.map(\.id)), chosen = Set(plan.worktrees.map(\.id))
+        let outcome = await clean(targets.filter { caches.contains($0.id) }, automatic: false, diskFree: diskFree)
+        let removed = chosen.isEmpty ? [] : await worktrees.removeIdle(protectedPaths: protectedPaths, only: chosen, diskFree: diskFree)
+
+        let freed = max(Int64(diskFree() ?? 0) - Int64(start ?? 0), 0)
+        var text = "Freed \(Format.disk(UInt64(freed)))."
+        if UInt64(freed) < plan.total / 2 { text += " The rest was shared with installed projects, so deleting it frees nothing." }
+        if let failures = outcome?.failures, failures > 0 { text += " \(failures) cache\(failures == 1 ? "" : "s") skipped; see Storage." }
+        let kept = chosen.count - removed.count
+        if kept > 0 { text += " Kept \(kept) worktree\(kept == 1 ? "" : "s") that changed since the check." }
+        freeUpResult = text
+    }
+
     init(targets: [CleanupTarget] = CleanupCatalog.standard()) {
         self.targets = targets
         selected = Set(targets.filter(\.selectedByDefault).map(\.id))

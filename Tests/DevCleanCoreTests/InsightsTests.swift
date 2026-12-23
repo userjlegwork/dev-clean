@@ -61,7 +61,8 @@ private func snapshot(diskFree: UInt64 = 200 * GB, swapUsed: UInt64 = 0, swapTot
             let growth = FolderGrowth(path: "\(NSHomeDirectory())/\(relative)", bytes: 5 * GB, interval: 3_600)
             return Insights.evaluate(system: snapshot(), processes: [], growth: [growth]).first?.action
         }
-        #expect(action(".codex") == .showWorktrees)
+        #expect(action(".codex/worktrees") == .showWorktrees)
+        #expect(action(".codex/sessions") == .showDisk)
         #expect(action("Library/Caches/pip") == .showCaches)
         #expect(action("Downloads") == .showDisk)
     }

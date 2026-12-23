@@ -136,7 +136,7 @@ public enum Insights {
 
     private static func growthAdvice(_ path: String) -> String {
         switch growthAction(path) {
-        case .showWorktrees: "Usually new Codex worktrees."
+        case .showWorktrees: "Idle worktrees can be removed."
         case .showCaches: "A cache: it rebuilds itself after a cleanup."
         default: DiskUsage.hint(for: path).map { $0 + "." } ?? "See what else is using space."
         }

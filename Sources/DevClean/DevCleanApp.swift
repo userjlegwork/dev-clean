@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         monitor.onRefresh = { [unowned self] in
             automation.check(monitor: monitor, storage: storage)
             storage.diskUsage.check(diskFree: monitor.system?.disk.free)
+            storage.checkIfDue(monitor: monitor)
         }
         storage.diskUsage.onScan = { [unowned self] growth in monitor.growth = growth }
         // Opened by hand (Finder, Spotlight, `open`): show a window too, since the menu-bar

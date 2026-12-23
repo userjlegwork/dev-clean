@@ -68,6 +68,7 @@ struct DashboardView: View {
 
         if let system = monitor.system {
             gauges(system)
+            FreeUpView(monitor: monitor, storage: storage)
         } else {
             ProgressView().frame(maxWidth: .infinity)
         }

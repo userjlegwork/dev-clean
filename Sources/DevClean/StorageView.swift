@@ -70,7 +70,7 @@ private struct CachesView: View {
 
             actions
         }
-        .task { if storage.lastScan == nil { await storage.scan() } }
+        .task { if ScanAge.isOutdated(storage.lastScan) { await storage.scan() } }
     }
 
     private var header: some View {

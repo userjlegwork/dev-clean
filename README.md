@@ -82,6 +82,12 @@ needs the bundled app.
   someone did. The walks run on a dispatch queue because a `Task` awaited by the
   UI is raised to the UI's priority. After a cleanup only what was cleaned is
   measured again.
+- Free up space (`FreeUpPlan`): the button under the Disk bar cleans, after one
+  confirm, the caches ticked by default that nothing is using, and removes
+  worktrees that pass the same strict checks as automatic removal. It lists
+  what goes first and re-checks each item right before it goes. Sizes are
+  measured once a day in the background, only while the Mac is idle and the
+  dashboard is closed; Storage sections opened with older sizes measure again.
 - Large files (`LargeFileFinder`): Spotlight for home plus a walk of
   dot-folders (which Spotlight skips), ignoring phone/iCloud mounts. Files go
   to the Trash; anything under `~/Library` or open in a process (`lsof`) can
@@ -153,7 +159,7 @@ would break shows up before a release.
 | M6 | Developer ID signing and notarization | scripted; first signed release needs a Developer ID |
 | M7 | Quit or force stop apps and processes from Top memory | done |
 | M8 | Top memory by project; alerts with a direct action and dismiss | done |
-| M9 | One "Free up space" button for preselected caches and idle worktrees | planned |
+| M9 | One "Free up space" button for preselected caches and idle worktrees | done |
 | M10 | Lighter background scans; automatic cleanup every 2 days and of idle worktrees | done |
 
 Space freed should be reported from free-space before/after, not file sizes:
